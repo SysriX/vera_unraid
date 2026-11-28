@@ -59,7 +59,7 @@ import ed25519
 import netdetect
 import wgconf
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 PROGRAM = "vera-connect"                         # key of the program in UMA
 APP = "VERA-Connect"
 SERVICE = "VeraConnect"
@@ -262,14 +262,14 @@ class _BLOB(ctypes.Structure):
     _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
 
-def _dpapi(data: bytes, protect: bool) -> bytes:
+def _dpapi(data: bytes, protect: bool, machine: bool = False) -> bytes:
     if not WIN:
         return data
     crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
     buf = ctypes.create_string_buffer(data, len(data))
     src, dst = _BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), _BLOB()
     fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
-    ok = fn(ctypes.byref(src), "VERA-Connect" if protect else None, None, None, None, 0x1, ctypes.byref(dst))   # UI_FORBIDDEN
+    ok = fn(ctypes.byref(src), "VERA-Connect" if protect else None, None, None, None, 0x1 | (0x4 if machine else 0), ctypes.byref(dst))   # UI_FORBIDDEN (| LOCAL_MACHINE)
     if not ok:
         raise OSError(f"DPAPI fehlgeschlagen ({ctypes.GetLastError()})")
     try:
@@ -516,7 +516,86 @@ def explain(e: BaseException) -> str:
     return str(r)[:200]
 
 
-def request(dev: Device, base: str, method: str, path: str, data: dict | None = None, raw: bool = False, timeout: int = 30):
+# ------------------------------------------------------------------ shared UMA identity (one per computer, all SysriX programs)
+def shared_dir() -> str:
+    if os.environ.get("SYSRIX_SHARED"):
+        return os.environ["SYSRIX_SHARED"]
+    return os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "SysriX") if WIN else "/var/lib/sysrix"
+
+
+class SharedUmaDevice:
+    """One UMA identity per computer, used by VERA-Connect, DORA-Agent and every later SysriX program
+    (C:/ProgramData/SysriX/uma-device.json, key DPAPI machine scope, folder only SYSTEM/administrators).
+    UMA then knows the computer once; its approval scope decides which programs it gets. The program's own key proves
+    once that its former UMA entry belongs to this computer (`previous`) – UMA moves or merges that entry."""
+
+    FILE = "uma-device.json"
+    key_storage = "dpapi" if WIN else "file"
+
+    def __init__(self, own: Device):
+        self.own = own
+        f = own.refresh_facts()
+        raw = "|".join(str(f.get(k) or "").strip().upper() for k in ("uuid", "guid", "serial"))
+        mid = hashlib.sha256(("sysrix|" + raw).encode()).hexdigest()
+        folder = shared_dir()
+        path = os.path.join(folder, self.FILE)
+        d = self._read(path)
+        if d.get("machine_id") != mid or not d.get("key"):
+            os.makedirs(folder, exist_ok=True)
+            if WIN and not os.environ.get("SYSRIX_SHARED"):
+                subprocess.run(["icacls.exe", folder, "/inheritance:r", "/grant:r", f"{SID_SYSTEM}:(OI)(CI)F", f"{SID_ADMINS}:(OI)(CI)F", "/Q"],
+                               stdin=subprocess.DEVNULL, capture_output=True, creationflags=NOWIN)
+            new = {"machine_id": mid, "key": base64.b64encode(_dpapi(ed25519.new_secret(), True, machine=True)).decode(),
+                   "created": time.time(), "storage": self.key_storage, "by": PROGRAM}
+            try:                                              # first program on this computer creates it ...
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(new, fh)
+            except FileExistsError:                           # ... or the hardware changed: replace
+                if self._read(path).get("machine_id") != mid:
+                    tmp = f"{path}.{os.getpid()}.new"
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        json.dump(new, fh)
+                    os.replace(tmp, path)
+            d = self._read(path)                              # whatever is on disk now (another program may have won)
+            log("Gemeinsamer UMA-Geräteschlüssel:", "angelegt" if d.get("by") == PROGRAM else "übernommen")
+        self.machine_id = d["machine_id"]
+        self._secret = _dpapi(base64.b64decode(d["key"]), False)
+        self.public = base64.b64encode(ed25519.public_key(self._secret)).decode()
+
+    @staticmethod
+    def _read(path: str) -> dict:
+        for _ in range(5):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    return json.load(fh)
+            except FileNotFoundError:
+                return {}
+            except (OSError, ValueError):
+                time.sleep(0.2)                               # another program is writing it right now
+        return {}
+
+    def refresh_facts(self) -> dict:
+        return self.own.refresh_facts()
+
+    def fingerprint(self) -> dict:
+        return self.own.fingerprint()
+
+    def previous(self) -> list:
+        """Proof with the program's own key – lets UMA take over the entry this program had before UMA 0.4."""
+        if self.own.machine_id == self.machine_id:
+            return []
+        sig = ed25519.sign(self.own._secret, f"uma-link\n{self.machine_id}\n{self.public}".encode())
+        return [{"machine_id": self.own.machine_id, "public_key": self.own.public, "signature": base64.b64encode(sig).decode()}]
+
+    def headers(self, method: str, path: str, body: bytes) -> dict:
+        ts, nonce = str(int(time.time())), secrets.token_hex(16)
+        msg = f"{method}\n{path}\n{ts}\n{nonce}\n{hashlib.sha256(body).hexdigest()}".encode()
+        return {"X-Device": self.machine_id, "X-Time": ts, "X-Nonce": nonce,
+                "X-Signature": base64.b64encode(ed25519.sign(self._secret, msg)).decode()}
+
+
+def request(dev, base: str, method: str, path: str, data: dict | None = None, raw: bool = False, timeout: int = 30):
     """Signed request. path without host (signature covers it); base may carry a sub-path (https://host/vera)."""
     from urllib.parse import urlsplit
     full = base.rstrip("/") + path
@@ -1183,14 +1262,15 @@ class Agent:
             c["update_key"] = json.loads(info)["public_key"]
             save("config.json", c)
             log("Signaturschlüssel des Update-Servers gemerkt:", c["update_key"][:16] + "…")
-        f, uma_arch = self.dev.refresh_facts(), arch()[0]
+        dev = SharedUmaDevice(self.dev)                          # one UMA identity per computer (shared with DORA-Agent …)
+        f, uma_arch = dev.refresh_facts(), arch()[0]
         wgv = self.wg.version() if self.wg.installed() else ""
-        r = request(self.dev, base, "POST", "/u/check", {"program": PROGRAM, "version": VERSION, "arch": uma_arch,
-                                                          "machine_id": self.dev.machine_id, "public_key": self.dev.public,
+        r = request(dev, base, "POST", "/u/check", {"program": PROGRAM, "version": VERSION, "arch": uma_arch,
+                                                          "machine_id": dev.machine_id, "public_key": dev.public,
                                                           "hostname": f.get("hostname"), "domain": f.get("domain"),
                                                           "user": f.get("user"), "os": f.get("os"),
-                                                          "fingerprint": self.dev.fingerprint(), "key_storage": self.dev.key_storage,
-                                                          "enroll_key": c.get("uma_enroll_key", ""),
+                                                          "fingerprint": dev.fingerprint(), "key_storage": dev.key_storage,
+                                                          "enroll_key": c.get("uma_enroll_key", ""), "previous": dev.previous(),
                                                           "components": {"wireguard": wgv} if wgv else {}})
         self.uma_wg = next((x for x in r.get("components") or [] if x.get("name") == "wireguard"), None)
         set_status(update_state=r.get("status"), wg_source="UMA" if self.uma_wg else "Hersteller",
@@ -1200,7 +1280,7 @@ class Agent:
 
     def uma_fetch(self, item: dict, program: str) -> bytes:
         """Download from UMA and check SHA-256 + UMA signature for this program/component."""
-        blob = request(self.dev, self.uma_base(), "GET", item["url"], raw=True, timeout=900)
+        blob = request(SharedUmaDevice(self.dev), self.uma_base(), "GET", item["url"], raw=True, timeout=900)
         sha = hashlib.sha256(blob).hexdigest()
         msg = f"uma-release\n{program}\n{item['version']}\n{sha}".encode()
         if sha != item["sha256"] or not ed25519.verify(base64.b64decode(self.conf["update_key"]), msg, base64.b64decode(item["signature"])):
