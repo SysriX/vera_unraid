@@ -59,7 +59,7 @@ import ed25519
 import netdetect
 import wgconf
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 PROGRAM = "vera-connect"                         # key of the program in UMA
 APP = "VERA-Connect"
 SERVICE = "VeraConnect"
@@ -314,15 +314,74 @@ if (-not $u) { $e = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" 
   hostname=$env:COMPUTERNAME; domain=$(if ($cs.PartOfDomain) { $cs.Domain } else { "" }); user=$u; os="$($os.Caption) $($os.Version)"} | ConvertTo-Json -Compress
 """, 120)
     try:
-        return json.loads(o[o.index("{"):])
-    except ValueError:
-        log("Rechnerdaten nicht lesbar:", o[-300:])
-        return {"uuid": "", "guid": "", "serial": "", "hostname": os.environ.get("COMPUTERNAME", ""), "domain": "", "user": "", "os": platform.platform()}
+        f = json.loads(o[o.index("{"):])
+        if not (f.get("uuid") and f.get("guid")):
+            raise ValueError("UUID/MachineGuid fehlen")
+        save("facts.json", {k: v for k, v in f.items() if k in ("uuid", "guid", "serial", "board_serial", "disk_serial", "tpm_ek")})
+        return f
+    except ValueError as e:
+        log("Rechnerdaten nicht lesbar:", str(e), o[-300:])
+        # last good hardware values – a slow/failed WMI answer must not look like other hardware
+        return {**load("facts.json"), "hostname": os.environ.get("COMPUTERNAME", ""), "os": platform.platform()} if load("facts.json") \
+            else {"uuid": "", "guid": "", "serial": "", "hostname": os.environ.get("COMPUTERNAME", ""), "domain": "", "user": "", "os": platform.platform()}
 
 
 def compute_machine_id(f: dict) -> str:
     raw = "|".join(str(f.get(k) or "").strip().upper() for k in ("uuid", "guid", "serial"))
     return hashlib.sha256(("vera-connect|" + raw).encode()).hexdigest()
+
+# ------------------------------------------------------------------ stable device identity
+# The device key is the identity. It is only replaced when the hardware is proven to be different (cloned disk, other
+# computer) – never because WMI/PowerShell answered late or half (that made UMA ask again for known computers and left
+# revoked keys behind). "fp" (hardware values) is kept next to the key and compared tolerantly, like UMA does.
+_FP_STRONG, _FP_WEAK = ("smbios_uuid", "board_serial", "disk_serial", "tpm_ek"), ("bios_serial", "machine_guid")
+_FP_JUNK = {"", "0", "none", "null", "n/a", "na", "default string", "to be filled by o.e.m.", "to be filled by oem", "system serial number",
+            "ffffffff-ffff-ffff-ffff-ffffffffffff", "00000000-0000-0000-0000-000000000000", "03000200-0400-0500-0006-000700080009",
+            "not applicable", "not specified", "123456789", "chassis serial number", "base board serial number"}
+
+
+def _fp_clean(fp: dict) -> dict:
+    out = {}
+    for k in _FP_STRONG + _FP_WEAK:
+        v = str((fp or {}).get(k) or "").strip()
+        if v.lower() not in _FP_JUNK and len(v) >= 4 and len(set(v.replace("-", ""))) > 1:
+            out[k] = v.upper()
+    return out
+
+
+def hardware_readable(fp: dict) -> bool:
+    """SMBIOS UUID and MachineGuid both there = the hardware read worked (they make the id)."""
+    return bool(str((fp or {}).get("smbios_uuid") or "").strip() and str((fp or {}).get("machine_guid") or "").strip())
+
+
+def same_hardware(a: dict, b: dict) -> bool:
+    """Tolerant comparison (UMA: device_identity.compare != different)."""
+    a, b = _fp_clean(a), _fp_clean(b)
+    agree = sum(1 for k in _FP_STRONG if k in a and k in b and a[k] == b[k])
+    clash = sum(1 for k in _FP_STRONG if k in a and k in b and a[k] != b[k])
+    weak = sum(1 for k in _FP_WEAK if k in a and k in b and a[k] == b[k])
+    return (agree >= 2 and clash <= 1) or (agree == 1 and clash == 0 and weak >= 1)
+
+
+def keep_identity(d: dict, id_key: str, new_id: str, fp: dict) -> bool:
+    """True = keep the stored key. A new key only when the hardware is readable AND proven different."""
+    if not d.get("key"):
+        if not hardware_readable(fp):
+            raise RuntimeError("Hardware-Merkmale gerade nicht lesbar – Geräteschlüssel wird beim nächsten Versuch angelegt")
+        return False
+    if d.get(id_key) == new_id or not hardware_readable(fp):
+        return True
+    return bool(d.get("fp")) and same_hardware(d["fp"], fp)
+
+
+def wait_for_device(make):
+    """First start with unreadable hardware: wait and try again instead of creating a key from empty values."""
+    while True:
+        try:
+            return make()
+        except RuntimeError as e:
+            log(str(e))
+            time.sleep(60)
 
 
 class Device:
@@ -333,12 +392,16 @@ class Device:
         self.facts_at = time.time()
         mid = compute_machine_id(self.facts)
         d = load("device.json")
-        if d.get("machine_id") != mid or not d.get("key"):
+        fp = self.fingerprint()
+        if not keep_identity(d, "machine_id", mid, fp):
             if d.get("machine_id"):
-                log("Rechner-Kennung hat sich geändert (neue Hardware oder geklonter Datenträger) – neuer Geräteschlüssel, VERA fragt neu nach")
-            d = {"machine_id": mid, "key": protect(ed25519.new_secret()), "created": time.time()}
+                log("Andere Hardware erkannt (neuer Rechner oder geklonter Datenträger) – neuer Geräteschlüssel, VERA fragt neu nach")
+            d = {"machine_id": mid, "key": protect(ed25519.new_secret()), "created": time.time(), "fp": fp}
             save("device.json", d)
-        self.machine_id = mid
+        elif hardware_readable(fp) and d.get("fp") != fp:
+            d["fp"] = fp
+            save("device.json", d)
+        self.machine_id = d["machine_id"]
         self._secret = unprotect(d["key"])
         self.public = base64.b64encode(ed25519.public_key(self._secret)).decode()
 
@@ -546,28 +609,42 @@ class SharedUmaDevice:
         folder = shared_dir()
         path = os.path.join(folder, self.FILE)
         d = self._read(path)
-        if d.get("machine_id") != mid or not d.get("key"):
+        fp = own.fingerprint()
+        if not keep_identity(d, "machine_id", mid, fp):
             os.makedirs(folder, exist_ok=True)
             if WIN and not os.environ.get("SYSRIX_SHARED"):
                 subprocess.run(["icacls.exe", folder, "/inheritance:r", "/grant:r", f"{SID_SYSTEM}:(OI)(CI)F", f"{SID_ADMINS}:(OI)(CI)F", "/Q"],
                                stdin=subprocess.DEVNULL, capture_output=True, creationflags=NOWIN)
             new = {"machine_id": mid, "key": base64.b64encode(_dpapi(ed25519.new_secret(), True, machine=True)).decode(),
-                   "created": time.time(), "storage": self.key_storage, "by": PROGRAM}
+                   "created": time.time(), "storage": self.key_storage, "by": PROGRAM, "fp": fp}
             try:                                              # first program on this computer creates it ...
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     json.dump(new, fh)
-            except FileExistsError:                           # ... or the hardware changed: replace
-                if self._read(path).get("machine_id") != mid:
+            except FileExistsError:                           # ... or the hardware is proven to be different: replace
+                if not keep_identity(self._read(path), "machine_id", mid, fp):
                     tmp = f"{path}.{os.getpid()}.new"
                     with open(tmp, "w", encoding="utf-8") as fh:
                         json.dump(new, fh)
                     os.replace(tmp, path)
             d = self._read(path)                              # whatever is on disk now (another program may have won)
             log("Gemeinsamer UMA-Geräteschlüssel:", "angelegt" if d.get("by") == PROGRAM else "übernommen")
+        elif hardware_readable(fp) and d.get("fp") != fp:
+            self._write_fp(path, d, fp)
         self.machine_id = d["machine_id"]
         self._secret = _dpapi(base64.b64decode(d["key"]), False)
         self.public = base64.b64encode(ed25519.public_key(self._secret)).decode()
+
+    @staticmethod
+    def _write_fp(path: str, d: dict, fp: dict) -> None:
+        """Remember the hardware values next to the key (older files have none) – the key itself stays."""
+        try:
+            tmp = f"{path}.{os.getpid()}.fp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({**d, "fp": fp}, fh)
+            os.replace(tmp, path)
+        except OSError:
+            pass
 
     @staticmethod
     def _read(path: str) -> dict:
@@ -887,7 +964,7 @@ def _secure_cmd_dir() -> str:
 class Agent:
     def __init__(self):
         _load_extra_ca()
-        self.dev = Device()
+        self.dev = wait_for_device(Device)
         self.wg = WireGuard()
         self.state = load("state.json")
         self.events: list[str] = []
