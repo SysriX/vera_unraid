@@ -33,7 +33,7 @@ NIIF_INFO, NIIF_WARNING = 1, 2
 MF_STRING, MF_GRAYED, MF_CHECKED, MF_POPUP, MF_SEPARATOR = 0, 1, 0x8, 0x10, 0x800
 TPM_RETURNCMD, TPM_RIGHTBUTTON = 0x100, 0x2
 IMAGE_ICON, LR_LOADFROMFILE = 1, 0x10
-CMD_STATUS, CMD_REFRESH, CMD_LOG, CMD_SETTINGS, CMD_EXIT, CMD_CONNECT, CMD_DISCONNECT, CMD_DIAG, CMD_WINDOW = 1, 2, 3, 4, 5, 6, 7, 8, 9
+CMD_STATUS, CMD_REFRESH, CMD_LOG, CMD_SETTINGS, CMD_EXIT, CMD_CONNECT, CMD_DISCONNECT, CMD_DIAG, CMD_WINDOW, CMD_UPDATE = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 CMD_TUNNEL = 100                                     # + index of the tunnel
 
 LRESULT = ctypes.c_ssize_t
@@ -256,7 +256,7 @@ def details(st: dict) -> str:
     lines += [f"Letzter Handshake: {_ago(st.get('last_handshake'))}",
               f"VERA: {st.get('vera') or '–'} (zuletzt erreicht {_ago(st.get('server_ok'))})"]
     if st.get("update_state"):
-        lines.append(f"Updates: {st['update_state']}")
+        lines.append(f"Updates: {st['update_state']}" + (f" (geprüft {_ago(st.get('update_checked'))})" if st.get("update_checked") else ""))
     if st.get("last_error"):
         lines.append(f"Letzter Fehler: {st['last_error']}")
     lines += ["", version_line(st) + (f" · WireGuard {st['wg_version']}" if st.get("wg_version") else "")]
@@ -354,6 +354,7 @@ class Tray:
             user32.AppendMenuW(m, MF_STRING | (0 if has_tunnel else MF_GRAYED), CMD_DISCONNECT,
                                ("Alle trennen" if len(tl) > 1 else "Trennen") if allowed or len(tl) > 1 else "Trennen (in VERA nicht erlaubt)")
         user32.AppendMenuW(m, MF_STRING | (0 if st["shown"] != "dead" else MF_GRAYED), CMD_REFRESH, "Konfiguration neu von VERA holen")
+        user32.AppendMenuW(m, MF_STRING | (0 if st["shown"] != "dead" else MF_GRAYED), CMD_UPDATE, "Nach Updates suchen")
         user32.AppendMenuW(m, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(m, MF_STRING, CMD_STATUS, "Status anzeigen …")
         user32.AppendMenuW(m, MF_STRING, CMD_DIAG, "Verbindung prüfen (Bericht auf den Desktop) …")
@@ -393,6 +394,8 @@ class Tray:
             self.flag("connect.flag", "Verbindet …")
         elif cmd == CMD_DISCONNECT:
             self.flag("disconnect.flag", "Wird getrennt – bis „Verbinden“ oder zum nächsten Neustart.")
+        elif cmd == CMD_UPDATE:
+            self.flag("update.flag", "Fragt beim Update-Server nach einer neuen Version.")
         elif cmd == CMD_REFRESH:
             self.flag("refresh.flag", "Holt die Konfiguration neu von VERA.")
         elif cmd == CMD_LOG:

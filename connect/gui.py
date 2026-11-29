@@ -135,6 +135,12 @@ class App:
         if not self.admin:
             ttk.Button(top, text="Als Administrator öffnen", command=self.reopen_admin).pack(side="right")
             ttk.Label(top, text="Verwalten fragt nach Administratorrechten", style="K.TLabel").pack(side="right", padx=8)
+        upd = ttk.Frame(r, padding=(12, 0, 12, 0))
+        upd.pack(fill="x")
+        self.upd = ttk.Label(upd, text="", style="K.TLabel")
+        self.upd.pack(side="left")
+        self.btn_upd = ttk.Button(upd, text="Nach Updates suchen", command=self.check_updates)
+        self.btn_upd.pack(side="left", padx=8)
         pane = ttk.PanedWindow(r, orient="horizontal")
         pane.pack(fill="both", expand=True, padx=12, pady=6)
 
@@ -252,6 +258,9 @@ class App:
         self.ver.config(text=f"Version {mine}" + (f" · Dienst {sv}" if sv and sv != mine else "")
                         + (f" · WireGuard {st['wg_version']}" if st.get("wg_version") else ""))
         self.svc.config(text=f"Dienst: {SERVICE_TEXT.get(state, state)}" + (f" – {st['message']}" if st.get("message") else ""))
+        self.upd.config(text="Updates: " + (st.get("update_state") or "noch nicht geprüft")
+                        + (f" (geprüft {ago(st['update_checked'])})" if st.get("update_checked") else "")
+                        + (f" · {st['update_server']}" if st.get("update_server") else ""))
         rows = st.get("tunnels") or []
         names = [t["name"] for t in rows]
         for iid in self.tree.get_children():
@@ -376,6 +385,15 @@ class App:
             c.create_text(w / 2, h / 2, text="Noch keine Live-Daten" if self.sel else "", fill="#8c919a")
 
     # ------------------------------------------------------------------ actions (user)
+    def check_updates(self):
+        """Ask the service to look for a new version in UMA right now (any user, like the tray)."""
+        try:
+            os.makedirs(os.path.join(self.data, "ui"), exist_ok=True)
+            open(os.path.join(self.data, "ui", "update.flag"), "w").close()
+            self.foot.config(text="Fragt beim Update-Server nach einer neuen Version …")
+        except OSError as e:
+            messagebox.showerror(TITLE, f"Geht nicht: {e}", parent=self.root)
+
     def toggle(self):
         t = self.row()
         if not t:

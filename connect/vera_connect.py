@@ -59,7 +59,7 @@ import ed25519
 import netdetect
 import wgconf
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 PROGRAM = "vera-connect"                         # key of the program in UMA
 APP = "VERA-Connect"
 SERVICE = "VeraConnect"
@@ -69,6 +69,9 @@ STOP = threading.Event()
 COMPILED = "__compiled__" in globals()
 SID_SYSTEM, SID_ADMINS, SID_USERS = "*S-1-5-18", "*S-1-5-32-544", "*S-1-5-32-545"
 WATCH_EVERY, HANDSHAKE_MAX, WG_CHECK_EVERY, SELF_CHECK_EVERY = 30, 180, 24 * 3600, 6 * 3600
+UPDATE_DELAY = float(os.environ.get("VC_UPDATE_DELAY", "120"))     # first update check after the start (like the DORA agent)
+UMA_STATE = {"ok": "aktuell", "pending": "wartet auf Freigabe in UMA", "blocked": "in UMA gesperrt",
+             "not_allowed": "in UMA für VERA-Connect nicht freigegeben", "disabled": "in UMA ausgeschaltet"}
 WG_DOWNLOAD = "https://download.wireguard.com/windows-client/"
 POLL_MIN = 20
 if os.environ.get("VC_FAST"):                                     # tests: seconds instead of minutes/hours
@@ -885,7 +888,8 @@ class Agent:
         self.wg = WireGuard()
         self.state = load("state.json")
         self.events: list[str] = []
-        self.next_poll = self.next_wg = self.next_self = 0.0
+        self.next_poll = self.next_wg = 0.0
+        self.next_self = time.time() + UPDATE_DELAY
         self.uma_wg = None
         self.rt: dict[str, dict] = {}                       # per tunnel: started, pause, next_restart
         self._summaries: dict[str, tuple] = {}
@@ -1273,7 +1277,10 @@ class Agent:
                                                           "enroll_key": c.get("uma_enroll_key", ""), "previous": dev.previous(),
                                                           "components": {"wireguard": wgv} if wgv else {}})
         self.uma_wg = next((x for x in r.get("components") or [] if x.get("name") == "wireguard"), None)
-        set_status(update_state=r.get("status"), wg_source="UMA" if self.uma_wg else "Hersteller",
+        st = UMA_STATE.get(r.get("status"), r.get("status"))
+        if r.get("key_state") == "pending_key":
+            st = "neuer Geräteschlüssel wartet auf Freigabe in UMA"
+        set_status(update_state=st, update_checked=time.time(), update_server=base, wg_source="UMA" if self.uma_wg else "Hersteller",
                    update_machine=r.get("machine") or "", update_key_state=r.get("key_state") or "")
         self.keep_credential(r.get("credential"), "uma-credential.json", "UMA")
         return r
@@ -1360,6 +1367,7 @@ class Agent:
         try:
             r = self.uma_check()
             if r is None:
+                set_status(update_state="kein Update-Server eingetragen", update_checked=time.time())
                 return
             if self.wg.installed():
                 self.wireguard_from_uma()
@@ -1368,8 +1376,9 @@ class Agent:
                 return
             if COMPILED and u.get("sha256") == own_sha256():           # same file under a higher version number
                 log(f"UMA bietet {u['version']} an – das ist aber genau diese EXE ({VERSION}); kein Update (Versionsnummer in UMA prüfen)")
-                set_status(update_state=f"UMA: {u['version']} ist dieselbe Datei wie {VERSION}")
+                set_status(update_state=f"UMA bietet {u['version']} an – das ist genau diese Datei ({VERSION}); Version in UMA korrigieren")
                 return
+            set_status(update_state=f"{u['version']} verfügbar – wird geladen …")
             blob = self.uma_fetch(u, PROGRAM)
             d = os.path.join(DATA, "update")
             os.makedirs(d, exist_ok=True)
@@ -1379,18 +1388,20 @@ class Agent:
             self.event(f"VERA-Connect {u['version']} geladen und geprüft – wird installiert")
             if SIMULATE or not COMPILED:
                 log("[simuliert/nicht kompiliert] Selbst-Update übersprungen:", new)
+                set_status(update_state=f"{u['version']} geladen und geprüft (Simulation – nicht installiert)")
                 return
             target = os.path.join(home_dir(), "vera-connect.exe")
+            set_status(update_state=f"installiert {u['version']} …")
             pid = spawn_detached([new, "upgrade", "--target", target])
             log(f"Update-Prozess gestartet (PID {pid})")
         except HttpError as e:
             log("Update-Server:", e)
-            set_status(update_state=f"Fehler: {e.detail}")
+            set_status(update_state=f"Fehler: {e.detail}"[:200], update_checked=time.time())
             self.next_self = time.time() + 3600
         except Exception as e:  # noqa: BLE001
             import traceback
             log("Selbst-Update:", e, traceback.format_exc()[-700:])
-            set_status(update_state=f"Fehler: {e}")
+            set_status(update_state=f"Fehler: {explain(e) if isinstance(e, (OSError, ValueError)) else e}"[:200], update_checked=time.time())
             self.next_self = time.time() + 3600
 
     # ----- flags of the tray / window (any user)
@@ -1401,7 +1412,7 @@ class Agent:
         except OSError:
             return
         for f in files:
-            if not f.endswith(".flag") or f in ("live.flag", "refresh.flag"):
+            if not f.endswith(".flag") or f in ("live.flag", "refresh.flag", "update.flag"):
                 continue
             if not take_flag(f):
                 continue
@@ -1806,6 +1817,10 @@ class Agent:
                     self.state["config_hash"] = ""
                     self.next_poll = 0
                     log("Konfiguration neu holen (Tray)")
+                if take_flag("update.flag"):                        # tray/window: "Nach Updates suchen"
+                    self.next_self = 0
+                    log("Nach Updates suchen (Tray/Fenster)")
+                    set_status(update_state="sucht nach Updates …")
                 if time.time() >= self.next_poll:
                     self.poll()
                 self.watch()
@@ -2369,6 +2384,7 @@ def main() -> None:
     dg = sub.add_parser("diagnose", help="Verbindung zu VERA/UMA prüfen und Bericht ausgeben")
     dg.add_argument("--out", default="", help="Bericht zusätzlich in diese Datei schreiben")
     sub.add_parser("version")
+    sub.add_parser("update", help="den Dienst sofort nach einer neuen Version fragen lassen (UMA)")
     sub.add_parser("embedded", help="eingebaute Einstellungen dieser EXE anzeigen")
     sub.add_parser("configure")
     g = sub.add_parser("upgrade", help=argparse.SUPPRESS)
@@ -2427,6 +2443,10 @@ def main() -> None:
         print(json.dumps({k: ("…" if "KEY" in k and v else v) for k, v in e.items()}, ensure_ascii=False) if e else "keine eingebauten Einstellungen")
     elif a.cmd == "version":
         print(VERSION)
+    elif a.cmd == "update":
+        os.makedirs(os.path.join(DATA, "ui"), exist_ok=True)
+        open(os.path.join(DATA, "ui", "update.flag"), "w").close()
+        print("Der Dienst fragt jetzt bei UMA nach – Ergebnis unter „Status anzeigen“ bzw. im Protokoll.")
     elif a.cmd == "configure":
         configure()
     elif a.cmd == "upgrade":

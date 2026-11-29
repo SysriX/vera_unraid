@@ -2,6 +2,7 @@
 
 Ein Windows-Programm, das sich seine WireGuard-Konfiguration selbst von VERA holt, WireGuard installiert und aktuell hält, den Tunnel überwacht und sich selbst über [UMA](https://github.com/SysriX/uma_unraid) aktualisiert. Rechner einmal installieren und in VERA freigeben – danach kümmert sich niemand mehr darum, auch nicht nach einem Konfigurationsverlust, neuen Schlüsseln oder einem WireGuard-Update.
 
+> **Stand 1.5.1:** Auto-Update wie beim DORA-Agent: erste Prüfung bei UMA 2 Minuten nach dem Start, danach alle 6 Stunden; „Nach Updates suchen“ im Tray, im Fenster und als `vera-connect.exe update` (jeder Benutzer) prüft sofort. Status „Updates: aktuell / 1.5.2 verfügbar / installiert … / wartet auf Freigabe in UMA“ mit Zeitpunkt der letzten Prüfung im Fenster und unter „Status anzeigen“.
 > **Stand 1.4.0 (mit VERA 1.4.0):** Geräte-Ausweis – VERA-Connect schickt bei Anmeldung, Abfrage und UMA-Prüfung zusätzlich den Hardware-Fingerabdruck (SMBIOS-UUID, Mainboard-, BIOS- und Platten-Seriennummer, Hash des TPM-EK, MachineGuid) und den Schlüsselspeicher (`dpapi`). Den von VERA signierten Ausweis legt es als `credential.json` im Datenordner ab. Kennt VERA den Schlüssel nicht (401), meldet sich VERA-Connect neu an; ein neuer Schlüssel wartet dann in VERA auf „Schlüssel übernehmen“.
 >
 > **Stand 1.3.3:** Selbst-Update startet den Austausch außerhalb des Job-Objekts (Nuitka-onefile): erst mit Job-Ausbruch, sonst über WMI, zuletzt als einmalige geplante Aufgabe (SYSTEM) – vorher konnte der Update-Prozess zusammen mit dem Dienst beendet werden. Schleifenschutz: bietet UMA dieselbe Datei unter höherer Versionsnummer an, wird nicht installiert (Meldung im Status).
@@ -148,6 +149,8 @@ Die Befehle gehen als Datei in `C:\ProgramData\VERA-Connect\cmd\` an den Dienst 
 3. Die Rechner brauchen dafür keinen Zugriff auf wireguard.com – nur auf UMA (`/u/`).
 
 ## VERA-Connect selbst aktualisieren (UMA)
+
+**Automatisch:** Der Dienst fragt 2 Minuten nach jedem Start und danach alle 6 Stunden bei UMA nach (bei einem Fehler nach 1 Stunde erneut). **Sofort:** Tray › „Nach Updates suchen“, im Fenster der gleichnamige Knopf oder `vera-connect.exe update`. Das Ergebnis steht im Fenster oben („Updates: …, geprüft vor …“) und unter „Status anzeigen“.
 
 1. In UMA das Programm **`vera-connect`** anlegen (Wer bekommt Updates? → nur freigegebene Rechner oder alle).
 2. Neue `VERA-Connect-Setup.exe` als neue Version hochladen und veröffentlichen.
