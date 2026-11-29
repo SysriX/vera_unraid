@@ -2,6 +2,7 @@
 
 Ein Windows-Programm, das sich seine WireGuard-Konfiguration selbst von VERA holt, WireGuard installiert und aktuell hält, den Tunnel überwacht und sich selbst über [UMA](https://github.com/SysriX/uma_unraid) aktualisiert. Rechner einmal installieren und in VERA freigeben – danach kümmert sich niemand mehr darum, auch nicht nach einem Konfigurationsverlust, neuen Schlüsseln oder einem WireGuard-Update.
 
+> **Stand 1.6.0:** Neues Tray-Symbol mit zwei Statuspunkten (links VERA, rechts WireGuard), klareres Schild, Tooltip und Menükopf mit beiden Zuständen, Hinweise bei Wechseln (VERA weg/wieder da, Tunnel ohne Verbindung, Heimnetz). Im Heimnetz (Tunnel pausiert) fragt VERA-Connect stündlich nach Updates (eine Minute nach dem Ankommen sofort), unterwegs mit laufendem Tunnel weiter alle 6 Stunden.
 > **Stand 1.5.1:** Auto-Update wie beim DORA-Agent: erste Prüfung bei UMA 2 Minuten nach dem Start, danach alle 6 Stunden; „Nach Updates suchen“ im Tray, im Fenster und als `vera-connect.exe update` (jeder Benutzer) prüft sofort. Status „Updates: aktuell / 1.5.2 verfügbar / installiert … / wartet auf Freigabe in UMA“ mit Zeitpunkt der letzten Prüfung im Fenster und unter „Status anzeigen“.
 > **Stand 1.4.0 (mit VERA 1.4.0):** Geräte-Ausweis – VERA-Connect schickt bei Anmeldung, Abfrage und UMA-Prüfung zusätzlich den Hardware-Fingerabdruck (SMBIOS-UUID, Mainboard-, BIOS- und Platten-Seriennummer, Hash des TPM-EK, MachineGuid) und den Schlüsselspeicher (`dpapi`). Den von VERA signierten Ausweis legt es als `credential.json` im Datenordner ab. Kennt VERA den Schlüssel nicht (401), meldet sich VERA-Connect neu an; ein neuer Schlüssel wartet dann in VERA auf „Schlüssel übernehmen“.
 >
@@ -53,7 +54,14 @@ Ist VERA nicht erreichbar, bleibt die letzte Konfiguration aktiv.
 
 ## Tray (ersetzt den von WireGuard)
 
-Symbol mit Statuspunkt: grün = verbunden · gelb = wartet auf Freigabe / verbindet · blau = von Hand getrennt · rot = keine Verbindung / gesperrt · grau = Dienst läuft nicht.
+Das VERA-Schild mit **zwei Punkten**, die unten links und rechts hinter dem Schild hervorschauen:
+
+| Punkt | grün | gelb | rot | grau | blau | kein Punkt |
+| --- | --- | --- | --- | --- | --- | --- |
+| **links – VERA** | erreichbar, freigegeben | wartet auf Freigabe · länger nicht erreicht · kein Zugang zugeordnet | nicht erreichbar · Fehler · abgelehnt · gesperrt | keine Adresse eingetragen | – | – |
+| **rechts – WireGuard** | Tunnel verbunden | verbindet · WireGuard wird eingerichtet | keine Verbindung | im Heimnetz pausiert | von Hand getrennt | noch kein Tunnel |
+
+Alles grau = der Dienst läuft nicht. Der Tooltip zeigt Version, „VERA: …“ und „WireGuard: …“ (mit Tunnelnamen), ebenso die zwei grauen Zeilen oben im Menü. Bei Wechseln erscheint ein Hinweis (VERA nicht/wieder erreichbar, Tunnel verbunden/ohne Verbindung, im Heimnetz/Heimnetz verlassen). Das Symbol wird in der Größe der Bildschirmskalierung geladen (scharf bei 125/150/200 %).
 
 Menü: oben grau die **laufende Version** („VERA-Connect 1.3.1“) und der Zustand · **VERA-Connect öffnen** (auch per Doppelklick) · **Tunnel ›** jeder Tunnel einzeln an/aus (Haken = verbunden, ★ = Standard) · **Verbinden** (Standard-Tunnel) / **Alle trennen** · Konfiguration neu holen · Status · Verbindung prüfen · Protokoll · Einstellungen (Administrator). Den Tunnel von VERA trennen geht nur, wenn VERA es erlaubt (Schalter unter Rechner). Von Hand getrennt bleibt ein Tunnel bis „Verbinden“ oder bis zum nächsten Neustart von Windows.
 
@@ -150,7 +158,7 @@ Die Befehle gehen als Datei in `C:\ProgramData\VERA-Connect\cmd\` an den Dienst 
 
 ## VERA-Connect selbst aktualisieren (UMA)
 
-**Automatisch:** Der Dienst fragt 2 Minuten nach jedem Start und danach alle 6 Stunden bei UMA nach (bei einem Fehler nach 1 Stunde erneut). **Sofort:** Tray › „Nach Updates suchen“, im Fenster der gleichnamige Knopf oder `vera-connect.exe update`. Das Ergebnis steht im Fenster oben („Updates: …, geprüft vor …“) und unter „Status anzeigen“.
+**Automatisch:** Der Dienst fragt 2 Minuten nach jedem Start und danach alle 6 Stunden bei UMA nach (bei einem Fehler nach 1 Stunde erneut). **Im Heimnetz** (mindestens ein Tunnel wegen Heimnetz pausiert, keiner läuft) fragt er **stündlich** und eine Minute nach dem Ankommen sofort – dort ist UMA direkt erreichbar, Updates kommen also schnell an. Unterwegs mit laufendem Tunnel bleibt es bei 6 Stunden. **Sofort:** Tray › „Nach Updates suchen“, im Fenster der gleichnamige Knopf oder `vera-connect.exe update`. Das Ergebnis steht im Fenster oben („Updates: …, geprüft vor …“) und unter „Status anzeigen“.
 
 1. In UMA das Programm **`vera-connect`** anlegen (Wer bekommt Updates? → nur freigegebene Rechner oder alle).
 2. Neue `VERA-Connect-Setup.exe` als neue Version hochladen und veröffentlichen.

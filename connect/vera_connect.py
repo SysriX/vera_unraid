@@ -59,7 +59,7 @@ import ed25519
 import netdetect
 import wgconf
 
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 PROGRAM = "vera-connect"                         # key of the program in UMA
 APP = "VERA-Connect"
 SERVICE = "VeraConnect"
@@ -70,12 +70,15 @@ COMPILED = "__compiled__" in globals()
 SID_SYSTEM, SID_ADMINS, SID_USERS = "*S-1-5-18", "*S-1-5-32-544", "*S-1-5-32-545"
 WATCH_EVERY, HANDSHAKE_MAX, WG_CHECK_EVERY, SELF_CHECK_EVERY = 30, 180, 24 * 3600, 6 * 3600
 UPDATE_DELAY = float(os.environ.get("VC_UPDATE_DELAY", "120"))     # first update check after the start (like the DORA agent)
+HOME_CHECK_EVERY = float(os.environ.get("VC_HOME_CHECK_EVERY", 3600))  # in the home network (tunnel paused): look more often
+HOME_ARRIVE_DELAY = float(os.environ.get("VC_HOME_ARRIVE_DELAY", 60))  # … and once shortly after arriving there
 UMA_STATE = {"ok": "aktuell", "pending": "wartet auf Freigabe in UMA", "blocked": "in UMA gesperrt",
              "not_allowed": "in UMA für VERA-Connect nicht freigegeben", "disabled": "in UMA ausgeschaltet"}
 WG_DOWNLOAD = "https://download.wireguard.com/windows-client/"
 POLL_MIN = 20
 if os.environ.get("VC_FAST"):                                     # tests: seconds instead of minutes/hours
     WATCH_EVERY, SELF_CHECK_EVERY, POLL_MIN = 2, 8, 2
+SELF_CHECK_EVERY = float(os.environ.get("VC_SELF_CHECK_EVERY", SELF_CHECK_EVERY))
 
 
 # IPv4 first: many connections have an AAAA record (e.g. dynamic DNS) whose IPv6 path does not reach the proxy.
@@ -890,6 +893,7 @@ class Agent:
         self.events: list[str] = []
         self.next_poll = self.next_wg = 0.0
         self.next_self = time.time() + UPDATE_DELAY
+        self.last_self, self.was_home = 0.0, False
         self.uma_wg = None
         self.rt: dict[str, dict] = {}                       # per tunnel: started, pause, next_restart
         self._summaries: dict[str, tuple] = {}
@@ -1072,7 +1076,7 @@ class Agent:
     def poll(self) -> None:
         c = self.conf
         if not c.get("url"):
-            set_status(state="no_url", message="Adresse von VERA fehlt – Einstellungen öffnen")
+            set_status(state="no_url", message="Adresse von VERA fehlt – Einstellungen öffnen", vera_state="no_url")
             self.next_poll = time.time() + 60
             return
         try:
@@ -1093,7 +1097,9 @@ class Agent:
             if self.state.get("allow_disconnect", True) != allow:
                 self.state["allow_disconnect"] = allow
                 self.keep()
-            set_status(server_ok=time.time(), allow_disconnect=allow, vera=c["url"], backup=bool(r.get("backup")))
+            set_status(server_ok=time.time(), allow_disconnect=allow, vera=c["url"], backup=bool(r.get("backup")),
+                       vera_state={"approved": "ok", "pending": "pending", "blocked": "blocked", "no_config": "no_config"}.get(r.get("status"), "ok"),
+                       vera_message=r.get("message") or "")
             self.learn_instance(c["url"])
             self.next_poll = time.time() + (POLL_MIN if os.environ.get("VC_FAST") else max(POLL_MIN, int(r.get("interval") or 60)))
             st = r.get("status")
@@ -1120,11 +1126,13 @@ class Agent:
                 elif STATUS.get("state") in ("pending", "start", "no_url", "offline", "error", "blocked"):
                     set_status(state="ready", message="")
         except HttpError as e:
-            set_status(state="error" if e.status != 403 else "denied", message=e.detail, last_error=str(e))
+            set_status(state="error" if e.status != 403 else "denied", message=e.detail, last_error=str(e),
+                       vera_state="error" if e.status != 403 else "denied", vera_message=e.detail)
             log("VERA:", e)
             self.next_poll = time.time() + 120
         except (OSError, ValueError) as e:                       # offline: keep using the cached configuration
             why = explain(e)
+            set_status(vera_state="offline", vera_message=why)
             set_status(state="offline" if not self.state.get("config") else STATUS.get("state", "offline"),
                        message=f"VERA nicht erreichbar: {why}" + (" – letzte Konfiguration bleibt aktiv" if self.state.get("config") else ""),
                        last_error=why)
@@ -1363,7 +1371,8 @@ class Agent:
 
     # ----- self update + components through UMA
     def self_update(self) -> None:
-        self.next_self = time.time() + SELF_CHECK_EVERY
+        self.last_self = time.time()
+        self.next_self = time.time() + (HOME_CHECK_EVERY if self.was_home else SELF_CHECK_EVERY)
         try:
             r = self.uma_check()
             if r is None:
@@ -1471,6 +1480,13 @@ class Agent:
             state = "up"
         prim = next((r for r in on if r["default"]), on[0] if on else None)
         extra = {"state": state, **({"message": ""} if state in ("up", "home") else {})}
+        home = bool(on) and any(r["state"] == "home" for r in on) and not any(r["state"] in ("up", "idle") for r in on)
+        if home and not self.was_home:                              # just arrived at home: look for updates soon
+            self.next_self = min(self.next_self, time.time() + HOME_ARRIVE_DELAY)
+            log(f"Im Heimnetz – Updates werden ab jetzt stündlich geprüft (nächste Prüfung in {int(HOME_ARRIVE_DELAY)} s)")
+        elif home:
+            self.next_self = min(self.next_self, self.last_self + HOME_CHECK_EVERY)
+        self.was_home = home
         tstate = ("user_off" if not vt["on"] else vt["state"]) if vt else "waiting"
         set_status(tunnel_state={"idle": "up", "connecting": "down", "off": "user_off"}.get(tstate, tstate), tunnels=rows,
                    wg_version=self.wg.version() if self.wg.installed() else "",

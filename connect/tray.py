@@ -3,8 +3,10 @@
 Replaces the tray of WireGuard. The service runs in session 0 and writes <data>\\status.json; this program
 (`vera-connect.exe tray`, started at every logon via HKLM\\...\\Run) shows it:
 
-    icon     VERA shield with a status dot: green = connected · yellow = waiting for approval / connecting
-             blue = disconnected by the user · red = no connection / blocked · grey = service not running
+    icon     VERA shield, two dots behind it sticking out at the bottom – left = VERA, right = WireGuard
+             VERA: green reachable · yellow waiting for approval / not seen for a while · red unreachable/error/blocked · grey no address
+             WireGuard: green connected · yellow connecting · red no connection · grey paused (home network) · blue disconnected
+             by the user · no dot = no tunnel yet; everything grey = service not running
     menu     open the window (tunnels live, import, backup) · each tunnel on/off · connect default / disconnect all
              (the VERA tunnel only if VERA allows it) · fetch configuration again · status · check · log · settings (admin) · close
     double click opens the window
@@ -101,9 +103,12 @@ STATE_TEXT = {"home": "im Heimnetz – Tunnel pausiert", "up": "verbunden", "rea
 TUNNEL_TEXT = {"home": "im Heimnetz (pausiert)", "up": "verbunden", "idle": "aktiv", "connecting": "verbindet …", "down": "keine Verbindung", "missing": "fehlt", "off": "getrennt"}
 
 
-# ------------------------------------------------------------------ icons: the VERA shield (app/web/icon.svg) + status dot
+# ------------------------------------------------------------------ icons: VERA shield + two status dots
 # Drawn with simple geometry (no image library on the computers): viewBox 64×64, 4×4 supersampling per pixel.
-BLUE, GREEN, ORANGE = (77, 195, 255), (61, 220, 132), (255, 179, 71)
+# Left dot = VERA (server), right dot = WireGuard (tunnels); both sit behind the shield and stick out at the bottom.
+DOT = {"green": (46, 204, 113), "red": (231, 76, 60), "yellow": (241, 196, 15), "grey": (149, 160, 166),
+       "blue": (52, 152, 219), "none": None}
+SHIELD_EDGE, SHIELD_V = (88, 196, 255), (120, 210, 255)
 
 
 def _seg(x, y, ax, ay, bx, by):
@@ -113,65 +118,74 @@ def _seg(x, y, ax, ay, bx, by):
 
 
 def _shield_half_width(y: float) -> float:
-    """Half width of the shield at height y (top point 32,3 · shoulders at y=12 · straight to y=30 · tip at 32,61)."""
-    if y < 3 or y > 61:
+    """Half width of the shield at height y (top 32,1 · shoulders y=8 · straight to y=26 · tip 32,58)."""
+    if y < 1 or y > 58:
         return -1
-    if y < 12:
-        return 24 * (y - 3) / 9
-    if y <= 30:
-        return 24
-    return 24 * (1 - ((y - 30) / 31) ** 1.7)
+    if y < 8:
+        return 21 * (0.35 + 0.65 * (y - 1) / 7)
+    if y <= 26:
+        return 21
+    return 21 * (1 - ((y - 26) / 32) ** 1.6)
 
 
-def _logo(x, y):
-    """Colour (r, g, b, a) of the VERA shield at viewBox point (x, y)."""
-    w_out, w_in = _shield_half_width(y), _shield_half_width(y)
+def _shield(x, y, grey):
+    w = _shield_half_width(y)
     dx = abs(x - 32)
-    if w_out < 0 or dx > w_out + 1.5:
-        return (0, 0, 0, 0)
-    if dx > w_in - 1.8 or y < 5 or y > 59:
-        return (*BLUE, 255)                                                 # border
-    g = max(0.0, min(1.0, (y - 3) / 58))
-    c = (int(42 + (20 - 42) * g), int(46 + (22 - 46) * g), int(54 + (26 - 54) * g))
-    if min(_seg(x, y, 19, 22, 32, 44), _seg(x, y, 32, 44, 45, 22)) <= 2.6:
-        c = BLUE                                                            # the V
-    if ((x - 19) ** 2 + (y - 22) ** 2) ** 0.5 <= 3.4:
-        c = GREEN
-    if ((x - 45) ** 2 + (y - 22) ** 2) ** 0.5 <= 3.4:
-        c = ORANGE
-    return (*c, 255)
+    if w < 0 or dx > w:
+        return None
+    if dx > w - 3.6 or y < 4.2 or y > 54.5:
+        c = SHIELD_EDGE                                                   # thick light border
+    else:
+        g = max(0.0, min(1.0, (y - 1) / 57))
+        c = (int(30 - 12 * g), int(38 - 14 * g), int(56 - 22 * g))      # dark navy
+        if min(_seg(x, y, 21, 17, 32, 40), _seg(x, y, 32, 40, 43, 17)) <= 4.0:
+            c = SHIELD_V                                                  # the V, bold
+    if grey:
+        v = int(0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2])
+        c = (v, v, v)
+    return c
 
 
-def _pixels(size: int, rgb: tuple, grey: bool) -> bytes:
-    """BGRA, bottom-up rows. Status dot lower right with white ring."""
+def _dot(x, y, cx, cy, rgb):
+    if rgb is None:
+        return None
+    d = ((x - cx) ** 2 + (y - cy) ** 2) ** 0.5
+    if d > 13:
+        return None
+    if d > 11.8:
+        return (40, 44, 52)                                               # dark edge (light taskbar)
+    if d > 9:
+        return (255, 255, 255)                                            # white ring (dark taskbar)
+    return rgb
+
+
+def _sample(x, y, left, right, grey):
+    c = _shield(x, y, grey)
+    if c is not None:
+        return c
+    return _dot(x, y, 12.5, 50.5, left) or _dot(x, y, 51.5, 50.5, right)
+
+
+def _pixels(size: int, left, right, grey: bool) -> bytes:
+    """BGRA, bottom-up rows (ICO)."""
     n, sub = size, 4
     out = bytearray()
     for py in range(n - 1, -1, -1):
         for px_ in range(n):
-            acc = [0.0, 0.0, 0.0, 0.0]
+            r = g = b = cnt = 0
             for sy in range(sub):
                 for sx in range(sub):
-                    x = (px_ + (sx + 0.5) / sub) * 64 / n
-                    y = (py + (sy + 0.5) / sub) * 64 / n
-                    r, g, b, a = _logo(x, y)
-                    if grey and a:
-                        r = g = b = int(0.3 * r + 0.59 * g + 0.11 * b)
-                    dd = ((x - 48) ** 2 + (y - 48) ** 2) ** 0.5
-                    if rgb is not None and dd <= 17:
-                        r, g, b, a = ((255, 255, 255) if dd > 13 else rgb) + (255,)
-                    acc[0] += r * a
-                    acc[1] += g * a
-                    acc[2] += b * a
-                    acc[3] += a
-            a = acc[3] / (sub * sub)
-            out += bytes((int(acc[2] / acc[3]), int(acc[1] / acc[3]), int(acc[0] / acc[3]), int(a))) if a else b"\x00\x00\x00\x00"
+                    c = _sample((px_ + (sx + 0.5) / sub) * 64 / n, (py + (sy + 0.5) / sub) * 64 / n, left, right, grey)
+                    if c:
+                        r, g, b, cnt = r + c[0], g + c[1], b + c[2], cnt + 1
+            out += bytes((b // cnt, g // cnt, r // cnt, 255 * cnt // (sub * sub))) if cnt else b"\x00\x00\x00\x00"
     return bytes(out)
 
 
-def _ico(sizes, rgb: tuple, grey: bool = False) -> bytes:
+def _ico(sizes, left=None, right=None, grey: bool = False) -> bytes:
     imgs = []
     for n in sizes:
-        px = _pixels(n, rgb, grey)
+        px = _pixels(n, left, right, grey)
         mask = bytes(((n + 31) // 32) * 4 * n)
         bih = struct.pack("<IiiHHIIiiII", 40, n, n * 2, 1, 32, 0, len(px) + len(mask), 0, 0, 0, 0)
         imgs.append((n, bih + px + mask))
@@ -184,15 +198,63 @@ def _ico(sizes, rgb: tuple, grey: bool = False) -> bytes:
 
 
 _ICONS: dict = {}
+SIZES = (16, 20, 24, 32, 40, 48)
 
 
-def icon(state: str):
-    if state not in _ICONS:
-        path = os.path.join(tempfile.gettempdir(), f"vera-connect-tray-{state}.ico")
-        with open(path, "wb") as f:
-            f.write(_ico((16, 24, 32), COLORS.get(state, COLORS["dead"]), grey=state == "dead"))
-        _ICONS[state] = user32.LoadImageW(None, path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE)
-    return _ICONS[state]
+def icon(left: str, right: str, grey: bool = False):
+    """Tray icon for (VERA colour, WireGuard colour) – drawn once, cached as .ico in %TEMP%, loaded in the small-icon
+    size of this screen (sharp at 125/150/200 %)."""
+    key = f"{left}-{right}-{'g' if grey else 'c'}"
+    if key not in _ICONS:
+        path = os.path.join(tempfile.gettempdir(), f"vera-connect-tray2-{key}.ico")
+        if not os.path.exists(path):
+            with open(path + ".new", "wb") as f:
+                f.write(_ico(SIZES, DOT.get(left), DOT.get(right), grey))
+            os.replace(path + ".new", path)
+        cx = user32.GetSystemMetrics(49) or 16                               # SM_CXSMICON
+        _ICONS[key] = user32.LoadImageW(None, path, IMAGE_ICON, cx, cx, LR_LOADFROMFILE)
+    return _ICONS[key]
+
+
+def vera_dot(st: dict) -> tuple[str, str]:
+    """(colour, text) of the left dot: VERA itself."""
+    if st.get("shown") == "dead":
+        return "grey", "Dienst läuft nicht"
+    vs = st.get("vera_state")
+    if vs is None:                                                         # service older than 1.6
+        vs = {"pending": "pending", "blocked": "blocked", "denied": "denied", "error": "error", "offline": "offline",
+              "no_url": "no_url"}.get(st.get("state"), "ok" if st.get("server_ok") else "unknown")
+    if vs == "ok":
+        age = time.time() - float(st.get("server_ok") or 0)
+        return ("green", "verbunden") if age < 900 else ("yellow", f"zuletzt erreicht {_ago(st.get('server_ok'))}")
+    return {"pending": ("yellow", "wartet auf Freigabe"), "no_config": ("yellow", "freigegeben, aber kein Zugang zugeordnet"),
+            "offline": ("red", "nicht erreichbar" + (f" ({st['vera_message']})" if st.get("vera_message") else "")),
+            "error": ("red", "Fehler" + (f": {st['vera_message']}" if st.get("vera_message") else "")),
+            "denied": ("red", "abgelehnt"), "blocked": ("red", "Rechner gesperrt"),
+            "no_url": ("grey", "keine Adresse eingetragen")}.get(vs, ("yellow", "startet"))
+
+
+def wg_dot(st: dict) -> tuple[str, str]:
+    """(colour, text) of the right dot: the WireGuard tunnels."""
+    if st.get("shown") == "dead":
+        return "grey", "Dienst läuft nicht"
+    tl = st.get("tunnels") or []
+    on = [t for t in tl if t.get("on")]
+    if not tl:
+        return ("yellow", "wird eingerichtet") if st.get("state") == "installing" else ("none", "kein Tunnel")
+    if not on:
+        return "blue", "getrennt"
+    names = lambda xs: ", ".join(t["name"] for t in xs)  # noqa: E731
+    bad = [t for t in on if t["state"] in ("down", "missing")]
+    if bad:
+        return "red", f"keine Verbindung ({names(bad)})"
+    if any(t["state"] == "connecting" for t in on):
+        return "yellow", f"verbindet ({names([t for t in on if t['state'] == 'connecting'])})"
+    home = [t for t in on if t["state"] == "home"]
+    up = [t for t in on if t["state"] in ("up", "idle")]
+    if home and not up:
+        return "grey", "im Heimnetz – pausiert"
+    return "green", f"verbunden ({names(up)})" + (f" · {names(home)} pausiert (Heimnetz)" if home else "")
 
 
 # ------------------------------------------------------------------ status
@@ -236,14 +298,12 @@ def version_line(st: dict) -> str:
 
 
 def tip_text(st: dict) -> str:
-    t = f"{version_line(st)} – {STATE_TEXT.get(st['shown'], st['shown'])}"
-    if st.get("tunnel"):
-        t += f"\nTunnel: {st['tunnel']}"
-    return t[:127]
+    t = f"{version_line(st)}\nVERA: {vera_dot(st)[1]}\nWireGuard: {wg_dot(st)[1]}"
+    return t if len(t) <= 127 else t[:126] + "…"
 
 
 def details(st: dict) -> str:
-    lines = [f"Zustand: {STATE_TEXT.get(st['shown'], st['shown'])}"]
+    lines = [f"VERA: {vera_dot(st)[1]}", f"WireGuard: {wg_dot(st)[1]}", f"Zustand: {STATE_TEXT.get(st['shown'], st['shown'])}"]
     if st.get("message"):
         lines.append(st["message"])
     tl = st.get("tunnels") or []
@@ -268,6 +328,7 @@ class Tray:
     def __init__(self, data: str):
         self.data, self.st = data, {"shown": None}
         self.started, self.restarting = time.time(), False
+        self.dots = (None, None)
         self.taskbar_created = -1
         hinst = kernel32.GetModuleHandleW(None)
         self._proc = WNDPROC(self._wndproc)
@@ -284,7 +345,7 @@ class Tray:
 
     def _add(self):
         self.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
-        self.nid.hIcon = icon("dead")
+        self.nid.hIcon = icon("grey", "grey", grey=True)
         self.nid.szTip = "VERA-Connect"
         shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self.nid))
 
@@ -314,26 +375,38 @@ class Tray:
     def refresh(self):
         st = read_status(self.data)
         self.restart_if_updated(st)
+        (vc, vt), (wc, wt) = vera_dot(st), wg_dot(st)
         self.nid.uFlags = NIF_ICON | NIF_TIP
-        self.nid.hIcon = icon(st["shown"])
+        self.nid.hIcon = icon(vc, wc, grey=st["shown"] == "dead")
         self.nid.szTip = tip_text(st)
         shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(self.nid))
-        old = self.st.get("shown")
-        if old not in (None, "dead") and old != st["shown"]:
-            if st["shown"] == "up":
-                self.balloon("VPN verbunden", f"Tunnel {st.get('tunnel') or ''}".strip())
-            elif st["shown"] == "down" and old == "up":
-                self.balloon("VPN getrennt", "VERA-Connect verbindet neu …", NIIF_WARNING)
-            elif st["shown"] == "pending":
-                self.balloon("VERA-Connect", "Der Rechner wartet in VERA auf Freigabe.")
+        old_v, old_w = self.dots
+        if self.st.get("shown") not in (None, "dead") and st["shown"] != "dead":   # tell about changes, not about the start
+            if wc != old_w:
+                if wc == "green" and old_w in ("red", "yellow", "grey", "blue"):
+                    self.balloon("VPN verbunden", wt)
+                elif wc == "red":
+                    self.balloon("VPN ohne Verbindung", wt + " – VERA-Connect verbindet neu …", NIIF_WARNING)
+                elif wc == "grey" and "Heimnetz" in wt:
+                    self.balloon("Im Heimnetz", "Tunnel pausiert – das Netz ist direkt erreichbar.")
+                elif old_w == "grey" and wc in ("green", "yellow"):
+                    self.balloon("Heimnetz verlassen", "Tunnel wird wieder verbunden.")
+            if vc != old_v:
+                if vc == "red" and old_v == "green":
+                    self.balloon("VERA nicht erreichbar", vt, NIIF_WARNING)
+                elif vc == "green" and old_v == "red":
+                    self.balloon("VERA wieder erreichbar", "Verbindung zu VERA steht.")
+                elif "Freigabe" in vt:
+                    self.balloon("VERA-Connect", "Der Rechner wartet in VERA auf Freigabe.")
+        self.dots = (vc, wc)
         self.st = st
 
     def menu(self):
         st = self.st
         m = user32.CreatePopupMenu()
         user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, version_line(st)[:100])
-        user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, STATE_TEXT.get(st["shown"], st["shown"])[:100]
-                           + (f" · Tunnel {st['tunnel']}" if st.get("tunnel") else ""))
+        user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, f"VERA: {vera_dot(st)[1]}"[:100])
+        user32.AppendMenuW(m, MF_STRING | MF_GRAYED, 0, f"WireGuard: {wg_dot(st)[1]}"[:100])
         user32.AppendMenuW(m, MF_SEPARATOR, 0, None)
         alive = st["shown"] != "dead"
         user32.AppendMenuW(m, MF_STRING, CMD_WINDOW, "VERA-Connect öffnen …")
@@ -503,6 +576,10 @@ def close_running() -> bool:
 def run(data: str, selftest: float = 0) -> int:
     if user32.FindWindowW(CLASS, None):                    # one tray per session
         return 0
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)     # small-icon size of the real screen scaling → sharp icon
+    except (AttributeError, OSError):
+        pass
     t = Tray(data)
     if selftest:
         t.balloon("VERA-Connect", "Selbsttest")
