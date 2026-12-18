@@ -6,6 +6,8 @@
 
 `ghcr.io/sysrix/vera:latest`
 
+> **Stand 1.6.1:** Verlauf zeigt, **warum** kein Handshake mehr kam (am Rechner getrennt, im Heimnetz, Tunnel an ohne Verkehr, Handshake scheitert, Rechner aus, Gerät trotz Keepalive weg, Abbruch während Datenverkehr) – je Sitzung und als Zustand je Gerät.
+>
 > **Stand 1.6.0:** Seite **Verlauf**: wer war wann wie lange im VPN und wie viel Daten – Liniendiagramm (Datenverkehr + verbundene Geräte), Zeitstrahl je Gerät mit Infokarte beim Darüberfahren (Gerät, Besitzer, Rechner/Benutzer, von–bis, Dauer, Daten, Herkunfts-Adresse), Geräte- und Sitzungsliste, je Gerät der ganze Verlauf (Daten je Tag, Wann-verbunden-Raster). VERA fragt dafür jede Minute alle OPNsense ab; Aufbewahrung einstellbar (Standard 180 Tage). Siehe [docs/VERLAUF.md](docs/VERLAUF.md).
 >
 > **Stand 1.5.0:** Tunnel-Profile je Rechner (VERA-Connect 1.7 legt übernommene/eigene Tunnel verschlüsselt in VERA ab; ein anderer Rechner bekommt sie nur mit dem Passwort eines VERA-Administrators) – Rechner › Details › „Tunnel-Profile in VERA“.

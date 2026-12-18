@@ -26,7 +26,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 import wgconf
 
 TITLE = "VERA-Connect"
-STATE_TEXT = {"home": "im Heimnetz – pausiert", "up": "verbunden", "idle": "aktiv (Handshake erst bei Verkehr)", "connecting": "verbindet …", "down": "keine Verbindung",
+STATE_TEXT = {"home": "im Heimnetz – pausiert", "up": "verbunden", "idle": "an, kein Datenverkehr", "connecting": "verbindet …", "down": "keine Verbindung",
               "missing": "fehlt – wird eingerichtet", "off": "getrennt"}
 STATE_COLOR = {"home": "#2f7fd8", "up": "#2eb67d", "idle": "#2eb67d", "connecting": "#f0b428", "down": "#dc4646", "missing": "#dc4646", "off": "#8c919a"}
 SERVICE_TEXT = {"home": "im Heimnetz – Tunnel pausiert", "up": "verbunden", "ready": "verbindet …", "down": "keine Verbindung – wird neu verbunden", "pending": "wartet auf Freigabe in VERA",
@@ -341,7 +341,15 @@ class App:
                                   foreground=STATE_COLOR.get(t["state"] if t["on"] else "off"))
         self.vals["origin"].config(text="VERA (zentral verwaltet)" if t["source"] == "vera" else (t.get("origin") or "eigener Tunnel"))
         self.vals["endpoint"].config(text=lv.get("endpoint") or t.get("endpoint") or "–")
-        self.vals["handshake"].config(text=ago(lv.get("last_handshake") or t.get("last_handshake")) if t["on"] else "–")
+        hs_t = lv.get("last_handshake") or t.get("last_handshake")
+        quiet = len(h) >= 30 and not any(x[1] or x[2] for x in list(h)[-30:])
+        why = {"idle": "kein Keepalive – WireGuard macht einen Handshake nur bei Datenverkehr (keine Störung)",
+               "down": "die Gegenstelle antwortet nicht – Internet, Port/Weiterleitung, Endpunkt oder Schlüssel prüfen",
+               "connecting": "wartet auf die Gegenstelle", "home": "pausiert – der Rechner ist im Heimnetz",
+               "missing": "Tunnel fehlt – wird eingerichtet"}.get(t["state"]) if t["on"] else "Tunnel getrennt"
+        if t["on"] and t["state"] == "up" and quiet:
+            why = "gerade kein Datenverkehr (Keepalive hält die Verbindung)"
+        self.vals["handshake"].config(text=(ago(hs_t) if t["on"] else "–") + (f" – {why}" if why else ""))
         self.vals["rx"].config(text=f"{size(lv.get('rx', 0))}  ·  {size(rate[1])}/s" if lv.get("running") else "–")
         self.vals["tx"].config(text=f"{size(lv.get('tx', 0))}  ·  {size(rate[2])}/s" if lv.get("running") else "–")
         self.vals["address"].config(text=t.get("address") or "–")

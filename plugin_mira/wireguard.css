@@ -31,3 +31,8 @@
 .vk-karte .vk-titel{font-weight:600;font-size:14px;margin-bottom:4px}
 .vk-karte div span{display:inline-block;min-width:92px;color:var(--leise)}
 .vk-karte .ok-t{color:var(--ok)}
+.vk-grund{margin-top:6px;padding-top:6px;border-top:1px solid var(--rand);white-space:normal}
+.vk-g-ok{color:var(--ok)}.vk-g-warn{color:var(--warn)}.vk-g-bad{color:var(--bad)}.vk-g-info{color:var(--akzent2)}.vk-g-ruhe{color:var(--leise)}
+.vk-zust{font-size:12.5px;cursor:help}
+.vk-jetzt{margin:10px 0 2px;padding:8px 12px;border-radius:8px;background:color-mix(in srgb,currentColor 10%,transparent)}
+.vk-jetzt div{color:var(--text);opacity:.85}

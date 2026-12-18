@@ -436,8 +436,11 @@ function veraViews(ctx) {
       `<div><span>Bis</span>${x.active ? '<b class="ok-t">verbunden</b>' : esc(zeit(x.end))}</div>` +
       `<div><span>Dauer</span>${esc(dauer(x.duration))}</div>` +
       `<div><span>Daten</span>↓ ${esc(groesse(x.rx))} · ↑ ${esc(groesse(x.tx))}</div>` +
-      (x.endpoint ? `<div><span>von Adresse</span>${esc(x.endpoint)}</div>` : "");
+      (x.last_traffic && !x.active ? `<div><span>letzte Daten</span>${esc(zeit(x.last_traffic))}</div>` : "") +
+      (x.endpoint ? `<div><span>von Adresse</span>${esc(x.endpoint)}</div>` : "") +
+      (x.reason ? `<div class="vk-grund vk-g-${esc(x.reason.art)}"><b>Ende: ${esc(x.reason.text)}${x.end_final ? "" : " (vorläufig)"}</b><br>${esc(x.reason.info)}</div>` : "");
   }
+  const zustand = st => st ? h("span", { class: "vk-zust vk-g-" + (st.art || ""), title: st.info || "" }, st.text) : "–";
 
   // a box that follows the mouse over an element (data-i = index into items)
   function schwebeKarte(el, items, render) {
@@ -536,7 +539,8 @@ function veraViews(ctx) {
       mitGeraet ? { t: "Gerät", w: x => h("div", {}, h("b", {}, x.name), x.owner ? h("div", { class: "leise klein-t" }, x.owner) : null) } : null,
       mitGeraet ? { t: "Rechner", w: x => h("span", { class: "klein-t" }, GERAET(x) || "–") } : null,
       { t: "Von", w: x => h("span", { class: "klein-t" }, zeit(x.start)) },
-      { t: "Bis", w: x => x.active ? marke("verbunden", "ok") : h("span", { class: "klein-t" }, zeit(x.end)) },
+      { t: "Bis", w: x => x.active ? marke("verbunden", "ok") : h("div", {}, h("span", { class: "klein-t" }, zeit(x.end)),
+          x.reason ? h("div", { class: "klein-t vk-g-" + x.reason.art, title: x.reason.info }, x.reason.text + (x.end_final ? "" : " (vorläufig)")) : null) },
       { t: "Dauer", w: x => dauer(x.duration) },
       { t: "↓ empfangen", w: x => groesse(x.rx) }, { t: "↑ gesendet", w: x => groesse(x.tx) },
       { t: "von Adresse", w: x => h("span", { class: "klein-t leise" }, x.endpoint || "–") }].filter(Boolean);
@@ -602,7 +606,10 @@ function veraViews(ctx) {
         h("div", { class: "leiste" }, zurueck, h("h2", { style: { margin: 0 } }, dv.name),
           dv.owner ? h("span", { class: "leise" }, dv.owner) : null,
           dv.hostname ? marke(`VERA-Connect: ${dv.hostname}${dv.user ? " · " + dv.user : ""}`, "") : null,
-          h("span", { class: "leise klein-t" }, `${dv.firewall} · ${dv.address || ""}`)),
+          h("span", { class: "leise klein-t" }, `${dv.firewall} · ${dv.address || ""} · Keepalive ${dv.keepalive ? dv.keepalive + " s" : "aus"}`)),
+        dv.state ? h("div", { class: "vk-jetzt vk-g-" + (dv.state.art || "") }, h("b", {}, "Jetzt: " + dv.state.text),
+          dv.state.info ? h("div", { class: "klein-t" }, dv.state.info) : null) : null,
+        !dv.keepalive && !dv.hostname ? h("p", { class: "leise klein-t" }, "Ohne Keepalive macht WireGuard nur bei Datenverkehr einen Handshake – ein ruhender Tunnel erscheint hier dann als „nicht verbunden“. Mit Keepalive (z. B. 25 s in der Konfiguration des Geräts) ist er durchgehend sichtbar.") : null,
         h("div", { class: "vk-zahlen" },
           zahl("Sitzungen", tt.sessions), zahl("zusammen verbunden", dauer(tt.seconds)),
           zahl("↓ empfangen", groesse(tt.rx), "vk-z-rx"), zahl("↑ gesendet", groesse(tt.tx), "vk-z-tx"),
@@ -635,13 +642,14 @@ function veraViews(ctx) {
         h("p", { class: "leise klein-t" }, `VERA fragt jede ${d.sample_every >= 120 ? Math.round(d.sample_every / 60) + ". Minute" : "Minute"} alle Firewalls ab: verbunden heißt frischer Handshake (WireGuard erneuert ihn alle 2 Minuten, solange Verkehr läuft). Daten = Zuwachs der Zähler. ↓ = vom Gerät empfangen, ↑ = zum Gerät gesendet (Sicht der Firewall).`)),
       h("div", { class: "karte" }, h("h3", {}, "Datenverkehr und verbundene Geräte"), linienDiagramm(d)),
       h("div", { class: "karte" }, h("h3", {}, "Wer war wann verbunden"),
-        h("p", { class: "leise klein-t" }, "Maus über einen Balken: Sitzung im Detail · Klick auf Balken oder Namen: ganzer Verlauf des Geräts"),
+        h("p", { class: "leise klein-t" }, "Maus über einen Balken: Sitzung im Detail mit dem Grund, warum sie endete · Klick auf Balken oder Namen: ganzer Verlauf des Geräts"),
         d.devices.length ? zeitstrahl(d.sessions, d.devices, d.from, d.to, zu) : h("p", { class: "leise" }, "Im Zeitraum war niemand verbunden.")),
       h("div", { class: "karte" }, h("h3", {}, "Geräte"),
         tabelle([
           { t: "", w: x => punkt(x.active ? "ok" : "") },
           { t: "Gerät", w: x => h("div", {}, h("b", {}, x.name), x.owner ? h("div", { class: "leise klein-t" }, x.owner) : null) },
           { t: "Rechner", w: x => h("span", { class: "klein-t" }, GERAET(x) || "–") },
+          { t: "Zustand", w: x => zustand(x.state) },
           { t: "Sitzungen", w: x => d.sessions.filter(s => s.firewall_id === x.firewall_id && s.peer_id === x.peer_id).length },
           { t: "verbunden", w: x => dauer(d.sessions.filter(s => s.firewall_id === x.firewall_id && s.peer_id === x.peer_id).reduce((a, s) => a + s.duration, 0)) },
           { t: "↓ empfangen", w: x => groesse(x.rx) }, { t: "↑ gesendet", w: x => groesse(x.tx) }],

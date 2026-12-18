@@ -17,6 +17,23 @@ Zusätzlich speichert VERA den Datenverkehr in 5-Minuten-Abschnitten für die Di
 
 Hinweis: Ein Gerät ohne Verkehr und ohne `PersistentKeepalive` macht keinen Handshake – es gilt dann als nicht verbunden, auch wenn der Tunnel auf dem Gerät „an“ ist.
 
+## Warum kam kein Handshake mehr?
+
+Zu jeder beendeten Sitzung speichert VERA den **Grund** (Infokarte, Sitzungsliste) und zeigt für jedes Gerät den **Zustand jetzt** (Geräteliste, Geräteseite):
+
+| Grund | Woran VERA es erkennt | Bedeutung |
+| --- | --- | --- |
+| **am Rechner getrennt** | Bericht von VERA-Connect | Tunnel am Rechner von Hand getrennt |
+| **im Heimnetz pausiert** | Bericht von VERA-Connect | Rechner ist im Heimnetz, VERA-Connect hat den Tunnel pausiert |
+| **Tunnel an, kein Verkehr** | Bericht von VERA-Connect | Tunnel ist an, ohne Keepalive gibt es ohne Daten keinen Handshake – keine Störung |
+| **Handshake scheitert** | Bericht von VERA-Connect | Tunnel ist an, erreicht die Firewall aber nicht (Internet, Port, Endpunkt, Schlüssel) |
+| **Rechner meldet sich nicht** | VERA-Connect hat sich über 15 Minuten nicht gemeldet | Rechner aus, Standby oder ohne Internet |
+| **Gerät meldet sich nicht mehr** | Zugang hat Keepalive, trotzdem kein Handshake | Tunnel am Gerät getrennt, Gerät aus oder ohne Netz |
+| **kein Verkehr mehr (ohne Keepalive)** | kein Keepalive, die letzten Daten liegen länger zurück | Tunnel kann am Gerät noch an sein, es lief nur nichts |
+| **Abbruch während Datenverkehr** | bis zuletzt flossen Daten | Verbindung brach ab (Netz weg, Gerät aus, getrennt) |
+
+Bei Rechnern mit VERA-Connect ist der Grund erst **vorläufig**, bis deren nächster Bericht nach dem Ende eintrifft (VERA-Connect meldet sich bei einem Zustandswechsel sofort, sonst alle 5 Minuten); danach steht er fest. Für Handys & Co. kann VERA nur aus Keepalive und Datenfluss schließen – wer es eindeutig sehen will, stellt in deren Konfiguration `PersistentKeepalive = 25` ein: dann heißt „kein Handshake“ immer „Gerät nicht da“.
+
 ## Die Seite
 
 - **Zeitraum** 24 Stunden · 7 Tage · 30 Tage · 90 Tage; Kennzahlen: gerade verbunden, Geräte im Zeitraum, Sitzungen, ↓ / ↑.

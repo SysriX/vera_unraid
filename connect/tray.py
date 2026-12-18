@@ -101,7 +101,7 @@ STATE_TEXT = {"home": "im Heimnetz – Tunnel pausiert", "up": "verbunden", "rea
               "dead": "Dienst läuft nicht"}
 
 
-TUNNEL_TEXT = {"home": "im Heimnetz (pausiert)", "up": "verbunden", "idle": "aktiv", "connecting": "verbindet …", "down": "keine Verbindung", "missing": "fehlt", "off": "getrennt"}
+TUNNEL_TEXT = {"home": "im Heimnetz (pausiert)", "up": "verbunden", "idle": "an, kein Datenverkehr", "connecting": "verbindet …", "down": "keine Verbindung", "missing": "fehlt", "off": "getrennt"}
 
 
 # ------------------------------------------------------------------ icons: VERA shield + two status dots
@@ -255,7 +255,11 @@ def wg_dot(st: dict) -> tuple[str, str]:
     up = [t for t in on if t["state"] in ("up", "idle")]
     if home and not up:
         return "grey", "im Heimnetz – pausiert"
-    return "green", f"verbunden ({names(up)})" + (f" · {names(home)} pausiert (Heimnetz)" if home else "")
+    busy = [t for t in up if t["state"] == "up"]
+    idle = [t for t in up if t["state"] == "idle"]
+    txt = (f"verbunden ({names(busy)})" if busy else "") + (" · " if busy and idle else "") + \
+        (f"an, kein Datenverkehr ({names(idle)})" if idle else "")
+    return "green", txt + (f" · {names(home)} pausiert (Heimnetz)" if home else "")
 
 
 # ------------------------------------------------------------------ status

@@ -64,7 +64,7 @@ import ed25519
 import netdetect
 import wgconf
 
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 PROGRAM = "vera-connect"                         # key of the program in UMA
 APP = "VERA-Connect"
 SERVICE = "VeraConnect"
@@ -976,6 +976,7 @@ class Agent:
         self.next_poll = self.next_wg = 0.0
         self.next_self = time.time() + UPDATE_DELAY
         self.last_self, self.was_home = 0.0, False
+        self.state_vera_last, self.last_quick_poll = None, 0.0
         self.uma_wg = None
         self.rt: dict[str, dict] = {}                       # per tunnel: started, pause, next_restart
         self._summaries: dict[str, tuple] = {}
@@ -1665,6 +1666,10 @@ class Agent:
             self.next_self = min(self.next_self, self.last_self + HOME_CHECK_EVERY)
         self.was_home = home
         tstate = ("user_off" if not vt["on"] else vt["state"]) if vt else "waiting"
+        if vt and tstate != self.state_vera_last:                   # VERA should learn soon why the handshake stopped
+            if self.state_vera_last is not None and time.time() - self.last_quick_poll > 30:
+                self.next_poll, self.last_quick_poll = min(self.next_poll, time.time() + 5), time.time()
+            self.state_vera_last = tstate
         set_status(tunnel_state={"idle": "up", "connecting": "down", "off": "user_off"}.get(tstate, tstate), tunnels=rows,
                    wg_version=self.wg.version() if self.wg.installed() else "",
                    tunnel=prim["name"] if prim else self.default_name(), default=self.default_name(),
@@ -1719,8 +1724,8 @@ class Agent:
         if age is not None and age <= HANDSHAKE_MAX:
             r.update(state="up", pause=60)
             return
-        watched = n == self.vera_name() or self.summary(n).get("keepalive")
-        if not watched:                                             # no keepalive: a handshake only comes with traffic
+        watched = self.summary(n).get("keepalive")
+        if not watched:                                             # no keepalive (VERA tunnel too): a handshake only comes with traffic
             r["state"] = "idle"
             return
         r["state"] = "down" if time.time() - r["started"] >= HANDSHAKE_MAX else "connecting"

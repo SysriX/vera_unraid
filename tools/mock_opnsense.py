@@ -14,7 +14,7 @@ def u(): return str(uuid.uuid4())
 def k(): return base64.b64encode(uuid.uuid4().bytes * 2).decode()
 
 c1, c2 = u(), u()
-S["clients"][c1] = {"enabled": "1", "name": "iPhone_Max", "pubkey": k(), "psk": "", "tunneladdress": f"{net}.2/32", "serveraddress": "", "serverport": "", "keepalive": ""}
+S["clients"][c1] = {"enabled": "1", "name": "iPhone_Max", "pubkey": k(), "psk": "", "tunneladdress": f"{net}.2/32", "serveraddress": "", "serverport": "", "keepalive": "25" if os.environ.get("MOCK_DYNAMIC") else ""}
 S["clients"][c2] = {"enabled": "1", "name": "Laptop_Anna", "pubkey": k(), "psk": k(), "tunneladdress": f"{net}.3/32", "serveraddress": "", "serverport": "", "keepalive": ""}
 S["servers"][u()] = {"enabled": "1", "name": "RoadWarrior", "instance": "0", "pubkey": k(), "privkey": k(), "port": "51820",
                      "tunneladdress": f"{net}.1/24", "mtu": "", "dns": "192.168.0.1", "disableroutes": "0", "gateway": "", "peers": f"{c1},{c2}"}
@@ -89,6 +89,9 @@ def show(req: Request):
     rows = []
     dyn = os.environ.get("MOCK_DYNAMIC")                       # tests of the history: file with the indices of active peers
     active = json.load(open(dyn)) if dyn and os.path.exists(dyn) else None
+    quiet = []                                                 # {"active": [...], "quiet": [...]}: handshake fresh, no traffic
+    if isinstance(active, dict):
+        active, quiet = active.get("active", []), active.get("quiet", [])
     for i, (cu, c) in enumerate(S["clients"].items()):
         if active is None:
             rows.append({"type": "peer", "public-key": c["pubkey"], "endpoint": f"203.0.113.{i+5}:4{i}000",
@@ -98,7 +101,9 @@ def show(req: Request):
         if i in active:                                        # traffic flows, handshake fresh
             st["rx"] += 250_000 * (i + 1)
             st["tx"] += 40_000 * (i + 1)
-            st["hs"] = int(time.time()) - 5
+            st["hs"] = int(time.time()) - 1
+        elif i in quiet:                                       # keepalive only: handshake fresh, counters stay
+            st["hs"] = int(time.time()) - 1
         rows.append({"type": "peer", "public-key": c["pubkey"], "endpoint": f"203.0.113.{i+5}:4{i}000" if st["hs"] else "(none)",
                      "latest-handshake": st["hs"], "transfer-rx": st["rx"], "transfer-tx": st["tx"]})
     return {"rows": rows}
