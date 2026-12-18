@@ -18,6 +18,7 @@ from sqlalchemy import delete, select
 
 import clients
 import core
+import history
 from core import ApiToken, AuditLog, Firewall, User, UserSession, now, session
 from wgcore.api import build_router, build_share_router
 from wgcore.models import Instance, Peer, Store
@@ -61,6 +62,7 @@ async def lifespan(app):
     core.db_start()
     store()
     setup_code_announce()
+    history.start(_host, store)                                     # VPN history: who was connected when (every minute)
     core.log(f"VERA {core.VERSION} bereit")
     yield
 
@@ -571,6 +573,7 @@ app.include_router(build_router(_host, "/api/wg"))
 app.include_router(build_share_router(_host, "/wg-share", "VERA"))
 app.include_router(clients.build_public_router(_host))              # VERA-Connect (public, signed)
 app.include_router(clients.build_admin_router(_host, store))
+app.include_router(history.build_router(_host))
 
 
 @app.get("/health")

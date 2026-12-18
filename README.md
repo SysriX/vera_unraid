@@ -6,6 +6,8 @@
 
 `ghcr.io/sysrix/vera:latest`
 
+> **Stand 1.6.0:** Seite **Verlauf**: wer war wann wie lange im VPN und wie viel Daten – Liniendiagramm (Datenverkehr + verbundene Geräte), Zeitstrahl je Gerät mit Infokarte beim Darüberfahren (Gerät, Besitzer, Rechner/Benutzer, von–bis, Dauer, Daten, Herkunfts-Adresse), Geräte- und Sitzungsliste, je Gerät der ganze Verlauf (Daten je Tag, Wann-verbunden-Raster). VERA fragt dafür jede Minute alle OPNsense ab; Aufbewahrung einstellbar (Standard 180 Tage). Siehe [docs/VERLAUF.md](docs/VERLAUF.md).
+>
 > **Stand 1.5.0:** Tunnel-Profile je Rechner (VERA-Connect 1.7 legt übernommene/eigene Tunnel verschlüsselt in VERA ab; ein anderer Rechner bekommt sie nur mit dem Passwort eines VERA-Administrators) – Rechner › Details › „Tunnel-Profile in VERA“.
 >
 > **Stand 1.4.0:** Geräte-Ausweis für VERA-Connect (wie BERTA): Hardware-Fingerabdruck (SMBIOS-UUID, Mainboard-/BIOS-/Platten-Seriennummer, TPM-EK, MachineGuid), angehefteter Geräteschlüssel, von VERA signierter Ausweis, Sperrliste. Ein neuer Schlüssel derselben Rechner-Kennung wartet auf „Schlüssel übernehmen“ (der Rechner bleibt mit dem alten Schlüssel freigegeben); ein unbekannter Rechner mit gleicher Hardware wird als „gleiche Hardware wie …“ vorgeschlagen und kann **umgetragen** werden (Zugang, Tunnel, Sicherungen bleiben). Gleiche Hardware gibt nie automatisch frei. Braucht VERA-Connect 1.4.

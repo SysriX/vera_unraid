@@ -3,7 +3,7 @@
   "id": "vera",
   "name": "VERA",
   "title": "VPN Endpoint & Remote Access",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "author": "SysriX",
   "description": "WireGuard auf der OPNsense: Zugänge, neue Geräte, Konfigurationen, Standortverbindungen – in MIRA wie direkt in VERA.",
   "homepage": "https://github.com/SysriX/vera_unraid",
@@ -27,7 +27,8 @@
       "/api/users",
       "/api/audit",
       "/api/me",
-      "/api/clients"
+      "/api/clients",
+      "/api/history"
     ]
   },
   "ui": {
@@ -47,6 +48,10 @@
       {
         "id": "clients",
         "title": "Rechner"
+      },
+      {
+        "id": "history",
+        "title": "Verlauf"
       },
       {
         "id": "firewalls",

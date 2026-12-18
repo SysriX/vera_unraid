@@ -413,6 +413,242 @@ function veraViews(ctx) {
     if (a) main.append(await installerCard());
   } };
 
+  // ------------------------------------------------------------------ VPN history (who was connected when, how long, how much)
+  const hst = { hours: 24, dev: null };
+  const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  const dauer = sek => {
+    sek = Math.max(0, Math.round(sek || 0));
+    const d = Math.floor(sek / 86400), hh = Math.floor(sek % 86400 / 3600), m = Math.floor(sek % 3600 / 60);
+    return d ? `${d} T ${hh} h` : hh ? `${hh} h ${m} min` : m ? `${m} min` : `${sek} s`;
+  };
+  const zeit = (iso, mitTag = true) => {
+    const d = new Date(iso);
+    return d.toLocaleString("de-DE", mitTag ? { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" } : { hour: "2-digit", minute: "2-digit" });
+  };
+  const GERAET = x => x.hostname ? `${x.hostname}${x.user ? " · " + x.user : ""}` : "";
+
+  function infoKarte(x) {
+    return `<div class="vk-titel">${esc(x.name)}</div>` +
+      (x.owner ? `<div><span>Besitzer</span>${esc(x.owner)}</div>` : "") +
+      (GERAET(x) ? `<div><span>Rechner</span>${esc(GERAET(x))}</div>` : "") +
+      `<div><span>Firewall</span>${esc(x.firewall || "–")}</div>` +
+      `<div><span>Von</span>${esc(zeit(x.start))}</div>` +
+      `<div><span>Bis</span>${x.active ? '<b class="ok-t">verbunden</b>' : esc(zeit(x.end))}</div>` +
+      `<div><span>Dauer</span>${esc(dauer(x.duration))}</div>` +
+      `<div><span>Daten</span>↓ ${esc(groesse(x.rx))} · ↑ ${esc(groesse(x.tx))}</div>` +
+      (x.endpoint ? `<div><span>von Adresse</span>${esc(x.endpoint)}</div>` : "");
+  }
+
+  // a box that follows the mouse over an element (data-i = index into items)
+  function schwebeKarte(el, items, render) {
+    const tip = h("div", { class: "vk-karte" });
+    el.style.position = "relative";
+    el.append(tip);
+    el.addEventListener("mousemove", e => {
+      const t = e.target.closest("[data-i]");
+      if (!t || !el.contains(t)) { tip.style.display = "none"; return; }
+      tip.innerHTML = render(items[Number(t.dataset.i)]);
+      tip.style.display = "block";
+      const r = el.getBoundingClientRect();
+      let x = e.clientX - r.left + 14, y = e.clientY - r.top + 14;
+      if (x + tip.offsetWidth > r.width) x = e.clientX - r.left - tip.offsetWidth - 14;
+      if (y + tip.offsetHeight > r.height + 40) y = e.clientY - r.top - tip.offsetHeight - 10;
+      tip.style.left = Math.max(0, x) + "px";
+      tip.style.top = Math.max(0, y) + "px";
+    });
+    el.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+  }
+
+  // line chart: data per step (↓ / ↑) + connected devices (dashed, right axis)
+  function linienDiagramm(d) {
+    const W = 1000, H = 260, L = 64, R = 40, T = 16, B = 30;
+    const s = d.series, n = Math.max(1, s.length - 1);
+    const maxB = Math.max(1, ...s.map(p => Math.max(p.rx, p.tx)));
+    const maxA = Math.max(1, ...s.map(p => p.active)) <= 4 ? 4 : Math.ceil(Math.max(...s.map(p => p.active)) / 4) * 4;
+    const x = i => L + (W - L - R) * i / n, yB = v => T + (H - T - B) * (1 - v / maxB), yA = v => T + (H - T - B) * (1 - v / maxA);
+    const pfad = (k, y) => s.map((p, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(p[k]).toFixed(1)}`).join("");
+    const stufe = s.map((p, i) => `${i ? "H" + x(i).toFixed(1) + "V" : "M" + x(i).toFixed(1) + ","}${yA(p.active).toFixed(1)}`).join("");
+    let g = "";
+    for (let k = 0; k <= 4; k++) {
+      const yy = T + (H - T - B) * k / 4;
+      g += `<line x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" class="vk-gitter"/>` +
+        `<text x="${L - 6}" y="${yy + 4}" text-anchor="end" class="vk-achse">${esc(groesse(maxB * (4 - k) / 4))}</text>` +
+        (Number.isInteger(maxA * (4 - k) / 4) ? `<text x="${W - R + 6}" y="${yy + 4}" class="vk-achse">${maxA * (4 - k) / 4}</text>` : "");
+    }
+    const ticks = 6;
+    for (let k = 0; k <= ticks; k++) {
+      const i = Math.round(n * k / ticks);
+      g += `<text x="${x(i)}" y="${H - 8}" text-anchor="middle" class="vk-achse">${esc(zeit(s[i].t, d.step < 86400 && (d.step >= 3600 || k === 0 || k === ticks)))}</text>`;
+    }
+    const spalten = s.map((p, i) => `<rect data-i="${i}" x="${(x(i) - (W - L - R) / n / 2).toFixed(1)}" y="${T}" width="${((W - L - R) / n).toFixed(1)}" height="${H - T - B}" class="vk-spalte"/>`).join("");
+    const svg = `<svg viewBox="0 0 ${W} ${H}" class="vk-svg">${g}
+      <path d="${pfad("rx", yB)}" class="vk-rx"/><path d="${pfad("tx", yB)}" class="vk-tx"/><path d="${stufe}" class="vk-aktiv"/>${spalten}</svg>`;
+    const box = h("div", { class: "vk-diagramm" });
+    box.innerHTML = svg;
+    const je = d.step === 300 ? "je 5 Minuten" : d.step === 3600 ? "je Stunde" : "je Tag";
+    schwebeKarte(box, s, p => `<div class="vk-titel">${esc(new Date(p.t).toLocaleString("de-DE", { weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }))}</div>` +
+      `<div><span>↓ empfangen</span>${esc(groesse(p.rx))}</div><div><span>↑ gesendet</span>${esc(groesse(p.tx))}</div>` +
+      `<div><span>verbunden</span>${p.active} Gerät${p.active === 1 ? "" : "e"}</div>`);
+    return h("div", {}, box, h("div", { class: "vk-legende" },
+      h("span", { class: "vk-l-rx" }, `↓ empfangen ${je}`), h("span", { class: "vk-l-tx" }, `↑ gesendet ${je}`),
+      h("span", { class: "vk-l-aktiv" }, "verbundene Geräte (rechte Achse)")));
+  }
+
+  // timeline: one row per device, a bar per session; hover = info card, click = history of the device
+  function zeitstrahl(sessions, devices, von, bis, klick) {
+    const W = 1000, L = 210, R = 12, RH = 26, T = 8;
+    const a = new Date(von).getTime(), b = new Date(bis).getTime(), span = Math.max(1, b - a);
+    const x = t => L + (W - L - R) * Math.min(1, Math.max(0, (t - a) / span));
+    const rows = devices.map(dv => `${dv.firewall_id}:${dv.peer_id}`);
+    const H = T + rows.length * RH + 24;
+    let g = "";
+    devices.forEach((dv, r) => {
+      const y = T + r * RH;
+      g += `<rect x="0" y="${y}" width="${W}" height="${RH}" class="${r % 2 ? "vk-zeile2" : "vk-zeile"}"/>` +
+        `<text x="8" y="${y + 17}" class="vk-name" data-dev="${r}">${esc(dv.name.slice(0, 22))}${dv.owner ? `<tspan class="vk-achse"> ${esc(dv.owner.slice(0, 14))}</tspan>` : ""}</text>`;
+    });
+    sessions.forEach((x_, i) => {
+      const r = rows.indexOf(`${x_.firewall_id}:${x_.peer_id}`);
+      if (r < 0) return;
+      const s0 = new Date(x_.start).getTime(), s1 = x_.end ? new Date(x_.end).getTime() : b;
+      const x0 = x(s0), x1 = Math.max(x0 + 3, x(s1));
+      g += `<rect data-i="${i}" x="${x0.toFixed(1)}" y="${T + r * RH + 5}" width="${(x1 - x0).toFixed(1)}" height="${RH - 10}" rx="3" class="${x_.active ? "vk-balken-an" : "vk-balken"}"/>`;
+    });
+    for (let k = 0; k <= 6; k++) {
+      const t = a + span * k / 6;
+      g += `<line x1="${x(t)}" x2="${x(t)}" y1="${T}" y2="${H - 22}" class="vk-gitter"/>` +
+        `<text x="${x(t)}" y="${H - 6}" text-anchor="middle" class="vk-achse">${esc(zeit(new Date(t).toISOString(), span > 86400000 || k === 0))}</text>`;
+    }
+    const box = h("div", { class: "vk-diagramm" });
+    box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" class="vk-svg">${g}</svg>`;
+    schwebeKarte(box, sessions, infoKarte);
+    box.addEventListener("click", e => {
+      const t = e.target.closest("[data-i]"), n = e.target.closest("[data-dev]");
+      if (t) { const s = sessions[Number(t.dataset.i)]; klick(s.firewall_id, s.peer_id); }
+      else if (n) { const dv = devices[Number(n.dataset.dev)]; klick(dv.firewall_id, dv.peer_id); }
+    });
+    return box;
+  }
+
+  function sitzungsTabelle(sessions, klick, mitGeraet = true) {
+    const cols = [
+      { t: "", w: x => punkt(x.active ? "ok" : "") },
+      mitGeraet ? { t: "Gerät", w: x => h("div", {}, h("b", {}, x.name), x.owner ? h("div", { class: "leise klein-t" }, x.owner) : null) } : null,
+      mitGeraet ? { t: "Rechner", w: x => h("span", { class: "klein-t" }, GERAET(x) || "–") } : null,
+      { t: "Von", w: x => h("span", { class: "klein-t" }, zeit(x.start)) },
+      { t: "Bis", w: x => x.active ? marke("verbunden", "ok") : h("span", { class: "klein-t" }, zeit(x.end)) },
+      { t: "Dauer", w: x => dauer(x.duration) },
+      { t: "↓ empfangen", w: x => groesse(x.rx) }, { t: "↑ gesendet", w: x => groesse(x.tx) },
+      { t: "von Adresse", w: x => h("span", { class: "klein-t leise" }, x.endpoint || "–") }].filter(Boolean);
+    return tabelle(cols, sessions, { klick: klick ? x => klick(x.firewall_id, x.peer_id) : undefined, leer: "Keine Sitzungen" });
+  }
+
+  const zahl = (t, w, art = "") => h("div", { class: "vk-zahl " + art }, h("div", { class: "vk-wert" }, w), h("div", { class: "leise klein-t" }, t));
+
+  async function geraetVerlauf(main) {
+    const [fw, peer] = hst.dev;
+    const d = await ctx.api("GET", `/api/history/device?fw=${fw}&peer=${peer}&days=90`);
+    const dv = d.device, tt = d.totals;
+    const zurueck = h("button", { class: "klein", onclick: () => { hst.dev = null; ctx.rerender(); } }, "← Übersicht");
+    // data per day (last 90 days): stacked bars ↓ / ↑ with hover
+    const tage = [], heute = new Date();
+    for (let i = 89; i >= 0; i--) {
+      const t = new Date(heute.getFullYear(), heute.getMonth(), heute.getDate() - i);
+      const k = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, "0")}-${String(t.getDate()).padStart(2, "0")}`;
+      tage.push(d.days.find(x => x.day === k) || { day: k, rx: 0, tx: 0, seconds: 0 });
+    }
+    const W = 1000, H = 180, L = 64, T = 10, B = 24, bw = (W - L - 10) / tage.length;
+    const max = Math.max(1, ...tage.map(x => x.rx + x.tx));
+    let g = "";
+    for (let k = 0; k <= 3; k++) {
+      const yy = T + (H - T - B) * k / 3;
+      g += `<line x1="${L}" x2="${W - 10}" y1="${yy}" y2="${yy}" class="vk-gitter"/><text x="${L - 6}" y="${yy + 4}" text-anchor="end" class="vk-achse">${esc(groesse(max * (3 - k) / 3))}</text>`;
+    }
+    tage.forEach((x, i) => {
+      const hr = (H - T - B) * x.rx / max, ht = (H - T - B) * x.tx / max, xx = L + i * bw;
+      g += `<rect x="${xx + 1}" y="${H - B - hr}" width="${bw - 2}" height="${hr}" class="vk-bar-rx"/>` +
+        `<rect x="${xx + 1}" y="${H - B - hr - ht}" width="${bw - 2}" height="${ht}" class="vk-bar-tx"/>` +
+        `<rect data-i="${i}" x="${xx}" y="${T}" width="${bw}" height="${H - T - B}" class="vk-spalte"/>`;
+      if (i % 15 === 0 || i === tage.length - 1) g += `<text x="${xx + bw / 2}" y="${H - 6}" text-anchor="middle" class="vk-achse">${x.day.slice(8)}.${x.day.slice(5, 7)}.</text>`;
+    });
+    const balken = h("div", { class: "vk-diagramm" });
+    balken.innerHTML = `<svg viewBox="0 0 ${W} ${H}" class="vk-svg">${g}</svg>`;
+    schwebeKarte(balken, tage, x => `<div class="vk-titel">${esc(new Date(x.day + "T12:00").toLocaleDateString("de-DE", { weekday: "long", day: "2-digit", month: "2-digit", year: "numeric" }))}</div>` +
+      `<div><span>↓ empfangen</span>${esc(groesse(x.rx))}</div><div><span>↑ gesendet</span>${esc(groesse(x.tx))}</div><div><span>verbunden</span>${esc(dauer(x.seconds))}</div>`);
+    // last 14 days: one row per day, sessions over 0–24 h
+    const tageZeilen = [];
+    for (let i = 13; i >= 0; i--) tageZeilen.push(new Date(heute.getFullYear(), heute.getMonth(), heute.getDate() - i));
+    const RW = 1000, RL = 90, RH = 22, rH = tageZeilen.length * RH + 24;
+    let r = "";
+    tageZeilen.forEach((t0, ri) => {
+      const a = t0.getTime(), b = a + 86400000, y = ri * RH;
+      r += `<rect x="0" y="${y}" width="${RW}" height="${RH}" class="${ri % 2 ? "vk-zeile2" : "vk-zeile"}"/><text x="6" y="${y + 15}" class="vk-achse">${esc(t0.toLocaleDateString("de-DE", { weekday: "short", day: "2-digit", month: "2-digit" }))}</text>`;
+      d.sessions.forEach((x, i) => {
+        const s0 = new Date(x.start).getTime(), s1 = x.end ? new Date(x.end).getTime() : Date.now();
+        if (s1 < a || s0 > b) return;
+        const x0 = RL + (RW - RL - 8) * (Math.max(s0, a) - a) / 86400000, x1 = RL + (RW - RL - 8) * (Math.min(s1, b) - a) / 86400000;
+        r += `<rect data-i="${i}" x="${x0.toFixed(1)}" y="${y + 4}" width="${Math.max(3, x1 - x0).toFixed(1)}" height="${RH - 8}" rx="3" class="${x.active ? "vk-balken-an" : "vk-balken"}"/>`;
+      });
+    });
+    for (let hh = 0; hh <= 24; hh += 3) {
+      const xx = RL + (RW - RL - 8) * hh / 24;
+      r += `<line x1="${xx}" x2="${xx}" y1="0" y2="${rH - 20}" class="vk-gitter"/><text x="${xx}" y="${rH - 6}" text-anchor="middle" class="vk-achse">${hh} Uhr</text>`;
+    }
+    const tagesStrahl = h("div", { class: "vk-diagramm" });
+    tagesStrahl.innerHTML = `<svg viewBox="0 0 ${RW} ${rH}" class="vk-svg">${r}</svg>`;
+    schwebeKarte(tagesStrahl, d.sessions, infoKarte);
+    leeren(main,
+      h("div", { class: "karte" },
+        h("div", { class: "leiste" }, zurueck, h("h2", { style: { margin: 0 } }, dv.name),
+          dv.owner ? h("span", { class: "leise" }, dv.owner) : null,
+          dv.hostname ? marke(`VERA-Connect: ${dv.hostname}${dv.user ? " · " + dv.user : ""}`, "") : null,
+          h("span", { class: "leise klein-t" }, `${dv.firewall} · ${dv.address || ""}`)),
+        h("div", { class: "vk-zahlen" },
+          zahl("Sitzungen", tt.sessions), zahl("zusammen verbunden", dauer(tt.seconds)),
+          zahl("↓ empfangen", groesse(tt.rx), "vk-z-rx"), zahl("↑ gesendet", groesse(tt.tx), "vk-z-tx"),
+          zahl("erste Sitzung", tt.first ? zeit(tt.first) : "–"), zahl("letzte Sitzung", tt.last ? zeit(tt.last) : "–"))),
+      h("div", { class: "karte" }, h("h3", {}, "Daten je Tag (90 Tage)"), balken,
+        h("div", { class: "vk-legende" }, h("span", { class: "vk-l-rx" }, "↓ empfangen"), h("span", { class: "vk-l-tx" }, "↑ gesendet"))),
+      h("div", { class: "karte" }, h("h3", {}, "Wann verbunden (14 Tage)"), tagesStrahl),
+      h("div", { class: "karte" }, h("h3", {}, `Alle Sitzungen (${d.sessions.length})`), sitzungsTabelle(d.sessions, null, false)));
+  }
+
+  views.history = { titel: "Verlauf", zeigen: async main => {
+    if (hst.dev) return geraetVerlauf(main);
+    const d = await ctx.api("GET", `/api/history/overview?hours=${hst.hours}`);
+    const zu = (fw, peer) => { hst.dev = [fw, peer]; ctx.rerender(); };
+    const tt = d.totals;
+    const bereich = h("div", { class: "leiste" }, [[24, "24 Stunden"], [168, "7 Tage"], [720, "30 Tage"], [2160, "90 Tage"]].map(([k, t]) =>
+      h("button", { class: "klein" + (hst.hours === k ? " p" : ""), onclick: () => { hst.hours = k; ctx.rerender(); } }, t)));
+    const fehler = Object.values(d.errors || {});
+    const aufbewahrung = ctx.can("admin") ? h("span", { class: "klein-t leise" }, "Aufbewahrung ",
+      h("input", { type: "number", min: 7, max: 3650, value: d.keep_days, style: { width: "5em" }, onchange: async e => {
+        await versuch(() => ctx.api("PUT", `/api/history/settings?days=${Number(e.target.value)}`), "Gespeichert");
+      } }), " Tage") : h("span", { class: "klein-t leise" }, `Aufbewahrung ${d.keep_days} Tage`);
+    leeren(main,
+      h("div", { class: "karte" },
+        h("div", { class: "leiste" }, bereich, h("span", { style: { flex: 1 } }), aufbewahrung),
+        h("div", { class: "vk-zahlen" },
+          zahl("gerade verbunden", tt.active_now, tt.active_now ? "vk-z-an" : ""), zahl("Geräte im Zeitraum", tt.devices),
+          zahl("Sitzungen", tt.sessions), zahl("↓ empfangen", groesse(tt.rx), "vk-z-rx"), zahl("↑ gesendet", groesse(tt.tx), "vk-z-tx")),
+        fehler.length ? h("p", { class: "rot klein-t" }, "Firewall nicht erreichbar: " + fehler.join(" · ")) : null,
+        h("p", { class: "leise klein-t" }, `VERA fragt jede ${d.sample_every >= 120 ? Math.round(d.sample_every / 60) + ". Minute" : "Minute"} alle Firewalls ab: verbunden heißt frischer Handshake (WireGuard erneuert ihn alle 2 Minuten, solange Verkehr läuft). Daten = Zuwachs der Zähler. ↓ = vom Gerät empfangen, ↑ = zum Gerät gesendet (Sicht der Firewall).`)),
+      h("div", { class: "karte" }, h("h3", {}, "Datenverkehr und verbundene Geräte"), linienDiagramm(d)),
+      h("div", { class: "karte" }, h("h3", {}, "Wer war wann verbunden"),
+        h("p", { class: "leise klein-t" }, "Maus über einen Balken: Sitzung im Detail · Klick auf Balken oder Namen: ganzer Verlauf des Geräts"),
+        d.devices.length ? zeitstrahl(d.sessions, d.devices, d.from, d.to, zu) : h("p", { class: "leise" }, "Im Zeitraum war niemand verbunden.")),
+      h("div", { class: "karte" }, h("h3", {}, "Geräte"),
+        tabelle([
+          { t: "", w: x => punkt(x.active ? "ok" : "") },
+          { t: "Gerät", w: x => h("div", {}, h("b", {}, x.name), x.owner ? h("div", { class: "leise klein-t" }, x.owner) : null) },
+          { t: "Rechner", w: x => h("span", { class: "klein-t" }, GERAET(x) || "–") },
+          { t: "Sitzungen", w: x => d.sessions.filter(s => s.firewall_id === x.firewall_id && s.peer_id === x.peer_id).length },
+          { t: "verbunden", w: x => dauer(d.sessions.filter(s => s.firewall_id === x.firewall_id && s.peer_id === x.peer_id).reduce((a, s) => a + s.duration, 0)) },
+          { t: "↓ empfangen", w: x => groesse(x.rx) }, { t: "↑ gesendet", w: x => groesse(x.tx) }],
+          d.devices, { klick: x => zu(x.firewall_id, x.peer_id), leer: "Keine Geräte" })),
+      h("div", { class: "karte" }, h("h3", {}, "Sitzungen"), sitzungsTabelle(d.sessions.slice().reverse().slice(0, 300), zu)));
+  } };
+
   views.audit = { titel: "Protokoll", level: "write", zeigen: async main => {
     const d = await ctx.api("GET", "/api/audit?limit=500");
     leeren(main, h("div", { class: "karte" }, tabelle([

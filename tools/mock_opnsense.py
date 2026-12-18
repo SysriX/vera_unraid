@@ -1,5 +1,5 @@
 """Fake OPNsense API (WireGuard + firewall automation) for local tests. Usage: mock_opnsense.py PORT SITE"""
-import base64, sys, time, uuid
+import base64, json, os, sys, time, uuid
 from fastapi import FastAPI, Request, HTTPException
 import uvicorn
 
@@ -7,6 +7,7 @@ PORT, SITE = int(sys.argv[1]), sys.argv[2]
 KEY, SECRET = "testkey", "testsecret"
 app = FastAPI()
 net = "10.10.10" if SITE == "a" else "10.20.20"
+DYN = {}
 S = {"servers": {}, "clients": {}, "rules": {}, "aliases": {}, "reconfigs": 0, "applied": 0}
 
 def u(): return str(uuid.uuid4())
@@ -86,9 +87,20 @@ async def wg_action(kind: str, action: str, req: Request, uid: str = ""):
 def show(req: Request):
     auth(req)
     rows = []
+    dyn = os.environ.get("MOCK_DYNAMIC")                       # tests of the history: file with the indices of active peers
+    active = json.load(open(dyn)) if dyn and os.path.exists(dyn) else None
     for i, (cu, c) in enumerate(S["clients"].items()):
-        rows.append({"type": "peer", "public-key": c["pubkey"], "endpoint": f"203.0.113.{i+5}:4{i}000",
-                     "latest-handshake": int(time.time()) - (30 if i == 0 else 7200), "transfer-rx": 1234567 * (i + 1), "transfer-tx": 7654321})
+        if active is None:
+            rows.append({"type": "peer", "public-key": c["pubkey"], "endpoint": f"203.0.113.{i+5}:4{i}000",
+                         "latest-handshake": int(time.time()) - (30 if i == 0 else 7200), "transfer-rx": 1234567 * (i + 1), "transfer-tx": 7654321})
+            continue
+        st = DYN.setdefault(cu, {"rx": 0, "tx": 0, "hs": 0})
+        if i in active:                                        # traffic flows, handshake fresh
+            st["rx"] += 250_000 * (i + 1)
+            st["tx"] += 40_000 * (i + 1)
+            st["hs"] = int(time.time()) - 5
+        rows.append({"type": "peer", "public-key": c["pubkey"], "endpoint": f"203.0.113.{i+5}:4{i}000" if st["hs"] else "(none)",
+                     "latest-handshake": st["hs"], "transfer-rx": st["rx"], "transfer-tx": st["tx"]})
     return {"rows": rows}
 
 @app.post("/api/firewall/filter/{action}")

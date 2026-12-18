@@ -116,7 +116,9 @@ jobs:
           if (-not ((sc.exe query 'WireGuardTunnel$Eigen') -match 'RUNNING')) { throw "Eigener Tunnel-Dienst läuft nicht" }
           if (-not ((sc.exe query 'WireGuardTunnel$CI') -match 'RUNNING')) { throw "VERA-Tunnel läuft nicht mehr neben dem eigenen" }
           VC tunnel list
-          Write-Host "::notice title=Test::Eigener Tunnel importiert, läuft neben dem VERA-Tunnel"
+          $multi = (Get-ItemProperty 'HKLM:\SOFTWARE\WireGuard' -ErrorAction SilentlyContinue).MultipleSimultaneousTunnels
+          if ($multi -ne 1) { throw "MultipleSimultaneousTunnels nicht gesetzt ($multi)" }
+          Write-Host "::notice title=Test::Eigener Tunnel importiert, läuft neben dem VERA-Tunnel, MultipleSimultaneousTunnels = 1"
           $env:VC_BACKUP_PASSPHRASE = "ci-geheim-123"
           VC backup create --comment CI
           $list = (VC backup list) | ConvertFrom-Json

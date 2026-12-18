@@ -64,7 +64,7 @@ import ed25519
 import netdetect
 import wgconf
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 PROGRAM = "vera-connect"                         # key of the program in UMA
 APP = "VERA-Connect"
 SERVICE = "VeraConnect"
@@ -1598,9 +1598,38 @@ class Agent:
             return False
 
     # ----- watchdog (every tunnel that should run)
+    def ensure_multi_tunnels(self) -> None:
+        """WireGuard for Windows lets only one tunnel be active unless HKLM\\SOFTWARE\\WireGuard
+        MultipleSimultaneousTunnels = 1. Set as soon as the computer has more than one tunnel (own, VERA, found)."""
+        count = len(self.names()) + len(STATUS.get("foreign_tunnels") or [])
+        if count < 2 or self.state.get("multi_tunnels_set"):
+            return
+        if SIMULATE or not WIN:
+            log("[simuliert] MultipleSimultaneousTunnels = 1 gesetzt")
+        else:
+            import winreg
+            try:
+                k = winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WireGuard", 0,
+                                       winreg.KEY_READ | winreg.KEY_SET_VALUE | winreg.KEY_WOW64_64KEY)
+                try:
+                    have = winreg.QueryValueEx(k, "MultipleSimultaneousTunnels")[0]
+                except OSError:
+                    have = 0
+                if have != 1:
+                    winreg.SetValueEx(k, "MultipleSimultaneousTunnels", 0, winreg.REG_DWORD, 1)
+                    self.event(f"{count} Tunnel – WireGuard erlaubt jetzt mehrere gleichzeitig (MultipleSimultaneousTunnels = 1)")
+                winreg.CloseKey(k)
+            except OSError as e:
+                log("MultipleSimultaneousTunnels nicht setzbar:", e)
+                return
+        self.state["multi_tunnels_set"] = True
+        self.keep()
+        set_status(multi_tunnels=True)
+
     def watch(self) -> None:
         self.flags()
         names = self.names()
+        self.ensure_multi_tunnels()
         if not names:
             set_status(tunnel_state="waiting", tunnels=[])
             return

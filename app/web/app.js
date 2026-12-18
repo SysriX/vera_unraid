@@ -14,6 +14,7 @@ Object.assign(ANSICHT, VERA.views);
 const NAV = [
   ["wireguard", "WireGuard"],
   ["clients", "Rechner"],
+  ["history", "Verlauf"],
   ["firewalls", "Firewalls"],
   ["users", "Benutzer", "admin"],
   ["tokens", "Verbundene Apps", "admin"],
