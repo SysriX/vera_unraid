@@ -142,6 +142,55 @@ def _prune(s, client_id: int) -> None:
         s.delete(b)
 
 
+class Profile(Base):
+    """WireGuard tunnel of a computer that VERA-Connect keeps in VERA (own tunnels, taken-over WireGuard tunnels).
+    The configuration (with private key) is encrypted with VERA's key, like the private keys of VERA's own peers."""
+    __tablename__ = "vera_client_profile"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    client_id: Mapped[int] = mapped_column(Integer, index=True)
+    name: Mapped[str] = mapped_column(String(64), default="")
+    config_enc: Mapped[str] = mapped_column(Text, default="")
+    meta: Mapped[dict] = mapped_column(JSON, default=dict)
+    updated: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+PROFILE_MAX, PROFILE_CONF_MAX = 50, 64_000
+_admin_fails: dict[str, list[float]] = {}
+_admin_lock = threading.Lock()
+
+
+def profile_dict(p: Profile) -> dict:
+    m = p.meta or {}
+    return {"id": p.id, "name": p.name, "updated": p.updated.isoformat() if p.updated else None, "updated_local": _local(p.updated),
+            "address": m.get("address", ""), "endpoint": m.get("endpoint", ""), "origin": m.get("origin", ""), "auto": bool(m.get("auto"))}
+
+
+def verify_admin(username: str, password: str, key: str) -> str:
+    """Username of a VERA administrator with this password – for taking over profiles of other computers.
+    At most 5 failures in 15 minutes per computer/address, then 429."""
+    from argon2 import PasswordHasher
+    from argon2.exceptions import InvalidHashError, VerifyMismatchError
+    with _admin_lock:
+        lst = [t for t in _admin_fails.get(key, []) if time.time() - t < 900]
+        _admin_fails[key] = lst
+        if len(lst) >= 5:
+            raise HTTPException(429, "Zu viele falsche Anmeldungen – bitte 15 Minuten warten")
+    ok = False
+    with session() as s:
+        u = s.scalar(select(core.User).where(core.User.username == (username or "").strip()))
+        if u and u.enabled and u.pw_hash and u.role == "admin":
+            try:
+                ok = PasswordHasher().verify(u.pw_hash, password or "")
+            except (VerifyMismatchError, InvalidHashError):
+                ok = False
+    if not ok:
+        with _admin_lock:
+            _admin_fails.setdefault(key, []).append(time.time())
+        core.audit(username or "?", "VERA-Connect: Admin-Anmeldung für Profil-Übernahme fehlgeschlagen", key, ok=False)
+        raise HTTPException(401, "Benutzer oder Passwort falsch (nur VERA-Administratoren)")
+    return u.username
+
+
 class Setting(Base):
     __tablename__ = "vera_setting"
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -534,6 +583,86 @@ def build_public_router(host) -> APIRouter:
             _hist(s.get(Client, c.id), "Sicherung gelöscht")
         return {"ok": True}
 
+    # ---- tunnel profiles of VERA-Connect (approved computers; others only with a VERA admin password)
+    @r.post("/client/profiles/sync")
+    async def profiles_sync(req: Request):
+        """Replace the profiles of this computer with the ones sent (only tunnels marked "in VERA speichern")."""
+        c, d = await _approved(req)
+        prof = d.get("profiles") or []
+        if not isinstance(prof, list) or len(prof) > PROFILE_MAX:
+            raise HTTPException(400, f"höchstens {PROFILE_MAX} Profile")
+        clean_p = []
+        for p in prof:
+            name, conf = str(p.get("name") or "")[:64], p.get("config")
+            if not name or not isinstance(conf, str) or "[Interface]" not in conf or len(conf) > PROFILE_CONF_MAX:
+                raise HTTPException(400, f"Profil „{name or '?'}“ ist keine WireGuard-Konfiguration")
+            m = p.get("meta") or {}
+            meta = {"auto": bool(m.get("auto")), "origin": str(m.get("origin") or "")[:60], "address": str(m.get("address") or "")[:120],
+                    "endpoint": str(m.get("endpoint") or "")[:120],
+                    "home": {k: v for k, v in (m.get("home") or {}).items() if k in ("enabled", "networks", "check")}}
+            clean_p.append((name, conf, meta))
+        with session() as s:
+            have = {p.name: p for p in s.scalars(select(Profile).where(Profile.client_id == c.id))}
+            for name, conf, meta in clean_p:
+                p = have.pop(name, None) or Profile(client_id=c.id, name=name)
+                p.config_enc, p.meta, p.updated = core.encrypt(conf), meta, now()
+                s.add(p)
+            for p in have.values():
+                s.delete(p)
+            x = s.get(Client, c.id)
+            _hist(x, f"Tunnel-Profile gespeichert: {', '.join(n for n, _, _ in clean_p) or 'keine'}")
+        return {"ok": True, "count": len(clean_p)}
+
+    @r.post("/client/profiles/list")
+    async def profiles_list(req: Request):
+        c, _ = await _approved(req)
+        with session() as s:
+            return {"profiles": [profile_dict(p) for p in s.scalars(select(Profile).where(Profile.client_id == c.id).order_by(Profile.name))],
+                    "hostname": c.hostname}
+
+    @r.post("/client/profiles/others")
+    async def profiles_others(req: Request):
+        """Computers with profiles – for taking them over to this computer. Needs a VERA admin."""
+        c, d = await _approved(req)
+        ip = req.client.host if req.client else ""
+        who = verify_admin(d.get("username"), d.get("password"), f"{c.id}|{ip}")
+        with session() as s:
+            rows = s.scalars(select(Profile).where(Profile.client_id != c.id).order_by(Profile.client_id, Profile.name)).all()
+            clients = {x.id: x for x in s.scalars(select(Client).where(Client.id.in_({p.client_id for p in rows} or {0})))}
+            out: dict[int, dict] = {}
+            for p in rows:
+                cl = clients.get(p.client_id)
+                o = out.setdefault(p.client_id, {"client_id": p.client_id, "hostname": cl.hostname if cl else "?",
+                                                 "username": cl.username if cl else "", "status": cl.status if cl else "", "profiles": []})
+                o["profiles"].append(profile_dict(p))
+        core.audit(who, "VERA-Connect: Profile anderer Rechner angesehen", c.hostname, ip=ip)
+        return {"clients": list(out.values())}
+
+    @r.post("/client/profiles/fetch")
+    async def profiles_fetch(req: Request):
+        """Configurations to take over: own profiles freely, those of another computer only with a VERA admin."""
+        c, d = await _approved(req)
+        ip = req.client.host if req.client else ""
+        cid = int(d.get("client_id") or 0) or c.id
+        who = c.hostname
+        if cid != c.id:
+            who = verify_admin(d.get("username"), d.get("password"), f"{c.id}|{ip}")
+        names = set(d.get("names") or [])
+        with session() as s:
+            src = s.get(Client, cid)
+            if not src:
+                raise HTTPException(404, "Rechner unbekannt")
+            rows = [p for p in s.scalars(select(Profile).where(Profile.client_id == cid)) if not names or p.name in names]
+            out = [{"name": p.name, "config": core.decrypt(p.config_enc), "meta": p.meta or {}} for p in rows]
+            host = src.hostname
+            if cid != c.id:
+                _hist(s.get(Client, c.id), f"Profile von {host} übernommen ({', '.join(p['name'] for p in out)}) – freigegeben von {who}")
+                _hist(src, f"Profile an {c.hostname} übergeben ({', '.join(p['name'] for p in out)}) – freigegeben von {who}")
+        if cid != c.id:
+            core.audit(who, "VERA-Connect: Profile auf anderen Rechner übernommen", f"{host} → {c.hostname}",
+                       details=", ".join(p["name"] for p in out), ip=ip)
+        return {"profiles": out, "hostname": host}
+
     return r
 
 
@@ -584,15 +713,35 @@ def build_admin_router(host, store) -> APIRouter:
         peers = _peers()
         with session() as s:
             counts = dict(s.execute(select(Backup.client_id, func.count(Backup.id)).group_by(Backup.client_id)).all())
+            pcounts = dict(s.execute(select(Profile.client_id, func.count(Profile.id)).group_by(Profile.client_id)).all())
             all_c = list(s.scalars(select(Client).order_by(Client.status != "pending", Client.hostname)))
             names = {c.id: c.hostname or c.machine_id[:12] for c in all_c}
             rk = set(s.scalars(select(RevokedKey.public_key)))
-            rows = [client_dict(c, peers) | {"backups": counts.get(c.id, 0), "suggested_name": names.get(c.suggested_id, ""),
+            rows = [client_dict(c, peers) | {"backups": counts.get(c.id, 0), "profiles": pcounts.get(c.id, 0), "suggested_name": names.get(c.suggested_id, ""),
                                              "key_revoked": c.public_key in rk}
                     for c in all_c]
         return {"clients": rows, "enroll_key": setting("enroll_key") if u["level"] == "admin" else None,
                 "enroll_key_set": bool(setting("enroll_key")), "allow_disconnect": setting("allow_disconnect", "1") == "1",
                 "backup_keep": backup_keep(), "fp_labels": FP_LABELS, "signer": signing_public()}
+
+    @r.get("/{cid}/profiles")
+    def client_profiles(cid: int, u=Depends(read)):
+        with session() as s:
+            return {"profiles": [profile_dict(p) for p in s.scalars(select(Profile).where(Profile.client_id == cid).order_by(Profile.name))]}
+
+    @r.delete("/{cid}/profiles/{pid}")
+    def client_profile_delete(cid: int, pid: int, u=Depends(admin)):
+        with session() as s:
+            p = s.get(Profile, pid)
+            if not p or p.client_id != cid:
+                raise HTTPException(404, "Profil unbekannt")
+            name = p.name
+            s.delete(p)
+            c = s.get(Client, cid)
+            if c:
+                _hist(c, f"Tunnel-Profil {name} gelöscht von {u['name']}")
+        host.audit(u, "VERA-Connect: Tunnel-Profil gelöscht", name)
+        return {"ok": True}
 
     @r.get("/{cid}/backups")
     def client_backups(cid: int, u=Depends(read)):
@@ -784,6 +933,8 @@ def build_admin_router(host, store) -> APIRouter:
             for b in s.scalars(select(Backup).where(Backup.client_id == cid)).all():
                 s.delete(b)
                 n += 1
+            for p in s.scalars(select(Profile).where(Profile.client_id == cid)).all():
+                s.delete(p)
         host.audit(u, "VERA-Connect: Rechner entfernt", name,
                    details="Der WireGuard-Zugang bleibt bestehen" + (f", {n} Sicherung(en) gelöscht" if n else ""))
         return {"ok": True}

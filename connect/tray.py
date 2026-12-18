@@ -36,6 +36,7 @@ MF_STRING, MF_GRAYED, MF_CHECKED, MF_POPUP, MF_SEPARATOR = 0, 1, 0x8, 0x10, 0x80
 TPM_RETURNCMD, TPM_RIGHTBUTTON = 0x100, 0x2
 IMAGE_ICON, LR_LOADFROMFILE = 1, 0x10
 CMD_STATUS, CMD_REFRESH, CMD_LOG, CMD_SETTINGS, CMD_EXIT, CMD_CONNECT, CMD_DISCONNECT, CMD_DIAG, CMD_WINDOW, CMD_UPDATE = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
+CMD_ADOPT = 11
 CMD_TUNNEL = 100                                     # + index of the tunnel
 
 LRESULT = ctypes.c_ssize_t
@@ -329,6 +330,7 @@ class Tray:
         self.data, self.st = data, {"shown": None}
         self.started, self.restarting = time.time(), False
         self.dots = (None, None)
+        self.found = 0
         self.taskbar_created = -1
         hinst = kernel32.GetModuleHandleW(None)
         self._proc = WNDPROC(self._wndproc)
@@ -399,6 +401,10 @@ class Tray:
                 elif "Freigabe" in vt:
                     self.balloon("VERA-Connect", "Der Rechner wartet in VERA auf Freigabe.")
         self.dots = (vc, wc)
+        found = len(st.get("foreign_tunnels") or [])
+        if found > self.found:
+            self.balloon("Vorhandene WireGuard-Tunnel", f"{found} Tunnel gefunden – Rechtsklick › „Vorhandene Tunnel übernehmen …“")
+        self.found = found
         self.st = st
 
     def menu(self):
@@ -410,6 +416,8 @@ class Tray:
         user32.AppendMenuW(m, MF_SEPARATOR, 0, None)
         alive = st["shown"] != "dead"
         user32.AppendMenuW(m, MF_STRING, CMD_WINDOW, "VERA-Connect öffnen …")
+        if st.get("foreign_tunnels"):
+            user32.AppendMenuW(m, MF_STRING, CMD_ADOPT, f"Vorhandene Tunnel übernehmen ({len(st['foreign_tunnels'])}) …")
         tl = st.get("tunnels") or []
         self.menu_tunnels = [t["name"] for t in tl]
         if len(tl) > 1:
@@ -459,6 +467,9 @@ class Tray:
                 if t:
                     self.flag(("disconnect@" if t["on"] else "connect@") + n + ".flag", f"{'Trenne' if t['on'] else 'Verbinde'} {n} …")
             return
+        if cmd == CMD_ADOPT:
+            self.open_window(adopt=True)
+            return
         if cmd == CMD_WINDOW:
             self.open_window()
         elif cmd == CMD_STATUS:
@@ -483,9 +494,11 @@ class Tray:
         elif cmd == CMD_EXIT:
             user32.PostMessageW(self.hwnd, WM_CLOSE, 0, 0)
 
-    def open_window(self):
+    def open_window(self, adopt: bool = False):
         compiled = "__compiled__" in vars(sys.modules["__main__"]) or getattr(sys, "frozen", False)
         args = [os.path.abspath(sys.argv[0]), "gui", "--data", self.data] if compiled else             [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vera_connect.py"), "gui", "--data", self.data]
+        if adopt:
+            args = args + ["--adopt"]
         try:
             subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, creationflags=0x00000008 | 0x00000200 | 0x08000000)
         except OSError as e:

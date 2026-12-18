@@ -10,6 +10,7 @@
     vera-connect.exe run [--data DIR] [--simulate]              foreground (the service runs this); --simulate = no WireGuard changes
     vera-connect.exe tunnel list|import FILE|import-qr IMAGE|connect|disconnect|default|rename|delete …   (administrator)
     vera-connect.exe tunnel home NAME on|off [--networks 192.168.99.0/24] [--check host:port]             (administrator)
+    vera-connect.exe tunnel auto NAME on|off · tunnel found · tunnel adopt NAME|all [--auto] [--store]     (administrator)
     vera-connect.exe backup create|list|restore ID|delete ID                                            (administrator)
     vera-connect.exe qr-decode IMAGE                                                                    (any user)
 
@@ -26,6 +27,10 @@ Each can be connected on its own; the default tunnel connects after a restart of
 all traffic (0.0.0.0/0). The window (`gui`) shows every tunnel live (handshake, endpoint, transfer with rate graph) and
 manages them; changes go to the service as commands in cmd\\ (administrators only). Backups: tunnels + settings,
 sealed with a passphrase, stored in VERA (/client/backup/*), with a list of versions and restore.
+Since 1.7: existing WireGuard tunnels of the computer (WireGuard for Windows) are found and can be taken over, each tunnel
+can connect automatically whenever the computer is outside its home network, home detection works for every tunnel
+(VERA, own check address, DNS of the tunnel + learned router), tunnels can be kept as profiles in VERA for this computer
+and profiles of other computers can be taken over with the password of a VERA administrator.
 Since 1.3: home network detection – a tunnel pauses while an active adapter (not WireGuard) has an address in a network the
 tunnel reaches (AllowedIPs or own list) and VERA answers directly through that adapter with its known instance id
 (or an own check address answers); it reconnects when the network is left.
@@ -59,7 +64,7 @@ import ed25519
 import netdetect
 import wgconf
 
-VERSION = "1.6.1"
+VERSION = "1.7.0"
 PROGRAM = "vera-connect"                         # key of the program in UMA
 APP = "VERA-Connect"
 SERVICE = "VeraConnect"
@@ -979,6 +984,9 @@ class Agent:
         self.net_fp, self.next_net, self._inst_t = None, 0.0, 0.0
         self.state.setdefault("local", {})
         self.state.setdefault("home", {})
+        self.state.setdefault("adopted", [])
+        self.state.setdefault("foreign_ignored", [])
+        self.next_scan, self.profiles_dirty = 0.0, bool(self.state.get("profiles_dirty"))
         if self.state.get("user_off") is None:
             self.state["user_off"] = False
         boot = boot_time()
@@ -1055,15 +1063,27 @@ class Agent:
             self._summaries[name] = (h, s)
         return self._summaries[name][1]
 
+    def auto_of(self, name: str) -> bool:
+        """Tunnel connects by itself whenever the computer is outside its home network (and pauses inside it)."""
+        if name == self.vera_name():
+            return bool(self.state.get("vera_auto"))
+        return bool(self.local.get(name, {}).get("auto"))
+
     def boot_policy(self) -> None:
-        """After a restart of Windows only the default tunnel connects (the VERA tunnel also if VERA forbids disconnecting)."""
+        """After a restart of Windows the default tunnel and every automatic tunnel connect (the VERA tunnel also if VERA
+        forbids disconnecting). Of several tunnels that take all traffic only the first (default first) is used."""
         d = self.default_name()
         for n, t in self.local.items():
-            t["on"] = n == d
+            t["on"] = n == d or bool(t.get("auto"))
         if self.vera_name():
-            self.state["user_off"] = not (d == self.vera_name() or not self.state.get("allow_disconnect", True))
+            self.state["user_off"] = not (d == self.vera_name() or not self.state.get("allow_disconnect", True) or self.state.get("vera_auto"))
+        full = [n for n in ([d] if d else []) + self.names() if self.is_on(n) and self.summary(n).get("full_tunnel")]
+        for n in dict.fromkeys(full[1:]):
+            if n != full[0] and n != self.vera_name():
+                self.local[n]["on"] = False
         if self.names():
-            log(f"Windows neu gestartet – verbunden wird der Standard-Tunnel {d}")
+            on = [n for n in self.names() if self.is_on(n)]
+            log(f"Windows neu gestartet – verbunden werden: {', '.join(on) or 'keiner'}")
 
     def allow_disconnect(self) -> bool:
         return bool(STATUS.get("allow_disconnect", self.state.get("allow_disconnect", True)))
@@ -1108,7 +1128,9 @@ class Agent:
                         "public_key": s.get("public_key", ""), "full_tunnel": bool(s.get("full_tunnel")),
                         "last_handshake": live.get("last_handshake", 0), "origin": self.local.get(n, {}).get("origin", "VERA"),
                         "home": self.home_cfg(n), "home_networks": [str(x) for x in self.home_networks(n)],
-                        "home_why": self.rt.get(n, {}).get("home_why", "")})
+                        "home_why": self.rt.get(n, {}).get("home_why", ""), "auto": self.auto_of(n),
+                        "vera_store": bool(self.local.get(n, {}).get("vera_store")),
+                        "home_fp": (self.state["home"].get(n) or {}).get("fp") or {}})
         return out
 
     def report(self) -> dict:
@@ -1234,7 +1256,8 @@ class Agent:
     # ----- home network detection
     def home_cfg(self, name: str) -> dict:
         c = self.state["home"].get(name) or {}
-        return {"enabled": c.get("enabled", True), "networks": list(c.get("networks") or []), "check": c.get("check") or ""}
+        return {"enabled": c.get("enabled", True), "networks": list(c.get("networks") or []), "check": c.get("check") or "",
+                "fp": dict(c.get("fp") or {})}
 
     def tunnel_ips(self) -> set:
         return {a.split("/")[0] for n in self.names() for a in self.summary(n).get("address", [])}
@@ -1246,10 +1269,13 @@ class Agent:
         except Exception as e:  # noqa: BLE001
             log("Netzwerkadapter nicht lesbar:", e)
             self._local = []
-        fp = tuple(sorted((ip, pre) for ip, pre, _ in self._local))
+        sim = DATA if SIMULATE else None                             # router per address: same addresses, other network
+        fp = tuple(sorted((ip, pre, netdetect.gateway_mac(ip, sim)) for ip, pre, _ in self._local))
         changed = fp != self.net_fp
         if changed and self.net_fp is not None:
-            log("Netzwerk geändert:", ", ".join(f"{ip}/{pre}" for ip, pre in fp) or "keine Adresse")
+            log("Netzwerk geändert:", ", ".join(f"{ip}/{pre}" + (f" (Router {mac})" if mac else "") for ip, pre, mac in fp) or "keine Adresse")
+        if changed:
+            self.home_cache.clear()
         self.net_fp = fp
         return changed
 
@@ -1265,20 +1291,39 @@ class Agent:
         if not m:
             self.home_cache.pop(name, None)
             return False, ""
-        key = (m[0], str(m[1]), cfg["check"], self.conf.get("url"), self.state.get("vera_instance"))
+        key = (m[0], str(m[1]), cfg["check"], self.conf.get("url"), self.state.get("vera_instance"), (cfg["fp"] or {}).get("mac"))
         c = self.home_cache.get(name)
         if c and c["key"] == key and time.time() - c["t"] < (600 if c["home"] else 120):
             return c["home"], c["why"]
-        home, why = self.verify_home(m[0], nets, cfg["check"])
+        home, why = self.verify_home(m[0], nets, cfg["check"], name, m[1])
         self.home_cache[name] = {"key": key, "t": time.time(), "home": home, "why": why}
         if not home:
             log(f"Tunnel {name}: Adresse {m[0]} liegt in {m[1]}, aber kein Heimnetz – {why}")
         return home, why
 
-    def verify_home(self, local_ip: str, nets: list, check: str) -> tuple[bool, str]:
-        """Is the check address (default: VERA) reachable directly through the local adapter? Its address must lie in
-        one of the tunnel networks – a public address would also answer from any hotel network."""
+    def learn_fp(self, name: str, local_ip: str, net) -> str:
+        """Remember the router (MAC of the default gateway) of this home network – later it alone identifies it."""
+        mac = netdetect.gateway_mac(local_ip, DATA if SIMULATE else None)
+        if mac:
+            h = self.state["home"].setdefault(name, {})
+            if (h.get("fp") or {}).get("mac") != mac:
+                h["fp"] = {"mac": mac, "net": str(net), "learned": time.time()}
+                self.keep()
+                log(f"Tunnel {name}: Router {mac} von {net} als Heimnetz gemerkt")
+        return mac
+
+    def verify_home(self, local_ip: str, nets: list, check: str, name: str = "", net=None) -> tuple[bool, str]:
+        """Proof that the computer really is in the home network of this tunnel (not in a hotel with the same addresses):
+        1. own check address (host:port) answers through the local adapter, or
+        2. VERA (if it lies in these networks) answers through it with its known instance id, or
+        3. the router (MAC of the default gateway) is the one learned there before, or
+        4. nothing learned yet: a DNS server of the tunnel inside these networks answers on the LAN (TCP 53) –
+           then the router is learned and from now on step 3 decides."""
         import ipaddress
+        if not check and name:
+            ok, why = self._verify_auto(local_ip, nets, name, net)
+            if ok is not None:
+                return ok, why
         if check:
             u = urlsplit(check if "://" in check else "tcp://" + check)
             host, port = u.hostname or "", u.port or 443
@@ -1287,22 +1332,48 @@ class Agent:
                 return False, f"Prüfadresse {host} liegt nicht in den Heimnetzen"
             ok = netdetect.probe_tcp(host, port, local_ip)
             return ok, f"{host}:{port} direkt erreichbar über {local_ip}" if ok else f"{host}:{port} über {local_ip} nicht erreichbar"
+        return self._verify_vera(local_ip, nets)
+
+    def _verify_vera(self, local_ip: str, nets: list) -> tuple[bool | None, str]:
+        """True/False = VERA lies in these networks and did (not) answer; None = VERA is no proof here."""
+        import ipaddress
         url = self.conf.get("url") or ""
         host = urlsplit(url).hostname or ""
         if not host:
-            return False, "Adresse von VERA fehlt"
+            return None, "Adresse von VERA fehlt"
         inst = self.state.get("vera_instance")
         if not inst:
-            return False, "Kennung von VERA noch unbekannt"
+            return None, "Kennung von VERA noch unbekannt"
         addrs = netdetect.resolve4(host)
         if not any(ipaddress.ip_address(a) in n for a in addrs for n in nets):
-            return False, f"VERA ({host} → {', '.join(addrs) or '?'}) liegt nicht in den Heimnetzen"
+            return None, f"VERA ({host} → {', '.join(addrs) or '?'}) liegt nicht in den Heimnetzen"
         d = netdetect.probe_vera(url, local_ip, _ssl)
         if not d:
             return False, f"VERA über {local_ip} nicht erreichbar"
         if d.get("instance") != inst:
             return False, "dort antwortet ein anderes VERA"
         return True, f"VERA direkt erreichbar über {local_ip}"
+
+    def _verify_auto(self, local_ip: str, nets: list, name: str, net) -> tuple[bool | None, str]:
+        ok, why = self._verify_vera(local_ip, nets)
+        if ok:
+            self.learn_fp(name, local_ip, net)
+            return True, why
+        reasons = [why]
+        fp = self.home_cfg(name)["fp"]
+        if fp.get("mac"):
+            mac = netdetect.gateway_mac(local_ip, DATA if SIMULATE else None)
+            if mac and mac == fp["mac"]:
+                return True, f"Router {mac} des Heimnetzes erkannt (über {local_ip})"
+            return False, f"anderer Router ({mac or 'unbekannt'}) als im Heimnetz gelernt ({fp['mac']})" + (f"; {why}" if ok is False else "")
+        for d in netdetect.dns_in(self.summary(name), nets):
+            if netdetect.probe_tcp(d, 53, local_ip, 2):
+                mac = self.learn_fp(name, local_ip, net)
+                return True, f"DNS {d} des Tunnels direkt erreichbar über {local_ip}" + (f" – Router {mac} gemerkt" if mac else "")
+            reasons.append(f"DNS {d} über {local_ip} nicht erreichbar")
+        if ok is False:
+            return False, why
+        return False, "; ".join(r for r in reasons if r) or "keine Prüfmöglichkeit – unter „Heimnetz …“ eine Prüfadresse eintragen"
 
     def fetch_and_apply(self) -> None:
         r = request(self.dev, self.conf["url"], "POST", "/client/config", {})
@@ -1724,7 +1795,9 @@ class Agent:
             if a == "create":
                 name = self._check_new_name(req.get("name"))
                 self.local[name] = {"config": protect(text.encode()), "on": False, "created": time.time(),
-                                    "origin": str(req.get("origin") or "von Hand")[:40]}
+                                    "origin": str(req.get("origin") or "von Hand")[:40], "auto": bool(req.get("auto")),
+                                    "vera_store": bool(req.get("vera_store"))}
+                self.profiles_dirty = True
                 self.keep()
                 self.event(f"Tunnel {name} angelegt ({self.local[name]['origin']})")
                 if req.get("connect"):
@@ -1734,6 +1807,7 @@ class Agent:
             if name not in self.local:
                 raise CmdError("Nur eigene Tunnel lassen sich bearbeiten – der Tunnel von VERA kommt aus VERA")
             self.local[name]["config"] = protect(text.encode())
+            self.profiles_dirty = True
             self.keep()
             if self.is_on(name):
                 self.wg.remove_tunnel(name)                         # the watchdog installs the new version
@@ -1768,6 +1842,7 @@ class Agent:
             if self.state.get("default") == old:
                 self.state["default"] = new
             self.rt.pop(old, None)
+            self.profiles_dirty = True
             self.keep()
             self.event(f"Tunnel {old} heißt jetzt {new}" + (" – wird neu verbunden" if was_on else ""))
             return {"name": new}
@@ -1781,6 +1856,7 @@ class Agent:
             if self.state.get("default") == name:
                 self.state["default"] = None
             self.rt.pop(name, None)
+            self.profiles_dirty = True
             self.keep()
             self.event(f"Tunnel {name} gelöscht")
             return {}
@@ -1799,12 +1875,48 @@ class Agent:
                 except ValueError as e:
                     raise CmdError(f"„{x}“ ist kein IPv4-Netz (z. B. 192.168.99.0/24)") from e
             check = str(req.get("check") or "").strip()[:200]
+            old_fp = (self.state["home"].get(name) or {}).get("fp")
             self.state["home"][name] = {"enabled": bool(req.get("enabled", True)), "networks": nets, "check": check}
+            if old_fp and not req.get("forget"):
+                self.state["home"][name]["fp"] = old_fp
+            if "auto" in req:
+                self.set_auto(name, bool(req["auto"]))
+            if "vera_store" in req and name in self.local:
+                self.local[name]["vera_store"] = bool(req["vera_store"])
+            self.profiles_dirty = True
             self.home_cache.pop(name, None)
             self.keep()
             self.event(f"Heimnetz-Erkennung für {name}: {'an' if req.get('enabled', True) else 'aus'}"
                        + (f", Netze {', '.join(nets)}" if nets else "") + (f", Prüfung {check}" if check else ""))
             return {"name": name}
+        if a == "auto":
+            name = self.find(req.get("name"))
+            if not name:
+                raise CmdError("Tunnel unbekannt")
+            self.set_auto(name, bool(req.get("auto", True)))
+            return {"name": name}
+        if a == "foreign_scan":
+            return {"tunnels": self.scan_foreign(force=True)}
+        if a == "adopt":
+            return self.adopt(list(req.get("names") or []), dict(req.get("auto") or {}), bool(req.get("vera_store")))
+        if a == "foreign_ignore":
+            fs = {f["name"]: f for f in self.scan_foreign(force=True)}
+            for n in req.get("names") or list(fs):
+                if n in fs and fs[n]["key"] not in self.state["foreign_ignored"]:
+                    self.state["foreign_ignored"].append(fs[n]["key"])
+            self.keep()
+            self.scan_foreign(force=True)
+            return {}
+        if a == "profiles_own":
+            return self.vera_call("/client/profiles/list", {})
+        if a == "profiles_others":
+            return self.vera_call("/client/profiles/others", {"username": str(req.get("username") or ""), "password": str(req.get("password") or "")})
+        if a == "profiles_import":
+            return self.profiles_import(int(req.get("client_id") or 0), list(req.get("names") or []), str(req.get("username") or ""),
+                                        str(req.get("password") or ""), dict(req.get("auto") or {}), bool(req.get("vera_store")))
+        if a == "profiles_sync":
+            self.profiles_dirty = True
+            return self.sync_profiles()
         if a == "default":
             name = self.find(req.get("name"))
             if not name:
@@ -1825,6 +1937,194 @@ class Agent:
         if a == "backup_restore":
             return self.backup_restore(int(req.get("backup_id") or 0), str(req.get("passphrase") or ""), bool(req.get("settings")))
         raise CmdError(f"Unbekannter Befehl {a}")
+
+    # ----- automatic tunnels
+    def set_auto(self, name: str, auto: bool) -> None:
+        if name == self.vera_name():
+            self.state["vera_auto"] = auto
+        elif name in self.local:
+            self.local[name]["auto"] = auto
+        else:
+            raise CmdError("Tunnel unbekannt")
+        self.profiles_dirty = True
+        self.keep()
+        self.event(f"Tunnel {name}: automatisch {'an' if auto else 'aus'}")
+        if auto and not self.is_on(name):                          # outside the home network it connects now
+            try:
+                self.set_on(name, True, "Automatik")
+            except CmdError as e:
+                self.event(str(e))
+
+    # ----- WireGuard tunnels that were on the computer before (WireGuard for Windows)
+    def _foreign_candidates(self) -> list[tuple[str, str]]:
+        """(name, file) of tunnel configurations of WireGuard for Windows that VERA-Connect does not manage."""
+        out: dict[str, str] = {}
+        base = os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "WireGuard", "Data", "Configurations")
+        if SIMULATE:
+            base = os.path.join(DATA, "sim-wireguard", "Configurations")
+        try:
+            for f in sorted(os.listdir(base)):
+                if f.lower().endswith((".conf.dpapi", ".conf")):
+                    out.setdefault(f[: f.lower().index(".conf")], os.path.join(base, f))
+        except OSError:
+            pass
+        if WIN and not SIMULATE:                                    # tunnel services pointing to a file elsewhere
+            import winreg
+            try:
+                k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services")
+                for i in range(100000):
+                    try:
+                        sub = winreg.EnumKey(k, i)
+                    except OSError:
+                        break
+                    if not sub.lower().startswith("wireguardtunnel$"):
+                        continue
+                    try:
+                        img = str(winreg.QueryValueEx(winreg.OpenKey(k, sub), "ImagePath")[0])
+                    except OSError:
+                        continue
+                    m = re.search(r'/tunnelservice\s+"?([^"]+\.conf(?:\.dpapi)?)', img, re.I)
+                    if m:
+                        out.setdefault(sub.split("$", 1)[1], m.group(1))
+            except OSError:
+                pass
+        ours = os.path.normcase(os.path.join(DATA, "tunnel"))
+        return [(n, p) for n, p in out.items() if not os.path.normcase(p).startswith(ours)]
+
+    @staticmethod
+    def _read_foreign(path: str) -> str:
+        with open(path, "rb") as f:
+            raw = f.read(200_000)
+        if path.lower().endswith(".dpapi"):
+            raw = _dpapi(raw, False)                                # WireGuard's manager (SYSTEM) encrypted it for SYSTEM
+        return raw.decode("utf-8-sig", "replace")
+
+    def scan_foreign(self, force: bool = False, full: bool = False) -> list[dict]:
+        """Find WireGuard tunnels set up before VERA-Connect (or beside it). Without keys in the result unless full."""
+        if not force and time.time() < self.next_scan:
+            return STATUS.get("foreign_tunnels") or []
+        self.next_scan = time.time() + 600
+        skip = set(self.state["adopted"]) | set(self.state["foreign_ignored"])
+        found = []
+        for name, path in self._foreign_candidates():
+            try:
+                text = self._read_foreign(path)
+                s = wgconf.summary(text)
+            except (OSError, ValueError, wgconf.ConfError) as e:
+                log(f"Vorhandener Tunnel {name} nicht lesbar ({path}):", e)
+                continue
+            key = hashlib.sha256(text.strip().encode()).hexdigest()[:24]
+            if key in skip or any(self.config_of(n).strip() == text.strip() for n in self.local):
+                continue
+            peer = (s.get("peers") or [{}])[0]
+            item = {"name": name, "key": key, "path": path, "running": self.wg.svc_state(name) == "RUNNING" if not SIMULATE else False,
+                    "address": ", ".join(s.get("address", [])), "endpoint": peer.get("endpoint", ""),
+                    "allowed_ips": ", ".join(a for p in s.get("peers", []) for a in p["allowed_ips"]), "full_tunnel": s.get("full_tunnel"),
+                    "home_networks": [str(n) for n in netdetect.networks_of(s)]}
+            if full:
+                item["text"] = text
+            found.append(item)
+        public = [{k: v for k, v in f.items() if k != "text"} for f in found]
+        if [f["key"] for f in public] != [f["key"] for f in STATUS.get("foreign_tunnels") or []]:
+            if public:
+                self.event(f"Vorhandene WireGuard-Tunnel gefunden: {', '.join(f['name'] for f in public)} – im Fenster übernehmen")
+        set_status(foreign_tunnels=public, foreign_scanned=time.time())
+        adopt = self.conf.get("adopt")                              # setup ADOPT=all (silent installation)
+        if adopt and public:
+            c = self.conf
+            c.pop("adopt", None)
+            save("config.json", c)
+            if adopt == "all":
+                self.adopt([f["name"] for f in public], {f["name"]: bool(c.get("adopt_auto")) for f in public}, bool(c.get("adopt_store")))
+        return found if full else public
+
+    def _unique(self, name: str) -> str:
+        name = wgconf.safe_name(name)
+        if not self.find(name):
+            return name
+        for i in range(2, 100):
+            n = f"{name[:28]}-{i}"
+            if not self.find(n):
+                return n
+        raise CmdError("kein freier Name")
+
+    def _take_over(self, name: str, text: str, origin: str, on: bool, auto: bool, store: bool) -> str:
+        wgconf.parse(text)
+        new = self._unique(name)
+        self.local[new] = {"config": protect(text.encode()), "on": False, "created": time.time(), "origin": origin[:40],
+                           "auto": auto, "vera_store": store}
+        self.profiles_dirty = True
+        self.keep()
+        if on or auto:
+            try:
+                self.set_on(new, True, "Übernahme")
+            except CmdError as e:
+                self.event(str(e))
+        return new
+
+    def adopt(self, names: list, auto: dict, store: bool) -> dict:
+        found = {f["name"]: f for f in self.scan_foreign(force=True, full=True)}
+        done = []
+        for n in names:
+            f = found.get(n)
+            if not f:
+                continue
+            if self.wg.svc_state(n) != "MISSING" and not self.find(n):  # WireGuard's own service of this name: ours replaces it
+                if not SIMULATE:
+                    run([self.wg.exe, "/uninstalltunnelservice", n], 120)
+            new = self._take_over(n, f["text"], "WireGuard (übernommen)", f["running"], bool(auto.get(n)), store)
+            self.state["adopted"].append(f["key"])
+            if bool(auto.get(n)) and not self.state.get("default"):
+                self.state["default"] = new
+            done.append(new)
+            self.event(f"Vorhandener WireGuard-Tunnel {n} übernommen" + (f" als {new}" if new != n else "")
+                       + (" – automatisch" if auto.get(n) else "") + (" – wird in VERA gespeichert" if store else ""))
+        self.keep()
+        self.scan_foreign(force=True)
+        if store and done:
+            try:
+                self.sync_profiles()
+            except (HttpError, OSError, ValueError, CmdError) as e:
+                log("Profile nach VERA:", e)
+        return {"tunnels": done}
+
+    # ----- profiles in VERA (tunnels of this computer, stored encrypted by VERA; others' only with an admin password)
+    def sync_profiles(self) -> dict:
+        if not self.conf.get("url"):
+            raise CmdError("Adresse von VERA fehlt")
+        prof = []
+        for n, t in sorted(self.local.items()):
+            if not t.get("vera_store"):
+                continue
+            s = self.summary(n)
+            prof.append({"name": n, "config": self.config_of(n),
+                         "meta": {"auto": bool(t.get("auto")), "home": {k: v for k, v in self.home_cfg(n).items() if k != "fp"},
+                                  "origin": t.get("origin", ""), "address": ", ".join(s.get("address", [])),
+                                  "endpoint": ((s.get("peers") or [{}])[0]).get("endpoint", "")}})
+        h = hashlib.sha256(json.dumps(prof, sort_keys=True).encode()).hexdigest()
+        if h == self.state.get("profiles_hash") and not self.profiles_dirty:
+            return {"count": len(prof), "unchanged": True}
+        r = self.vera_call("/client/profiles/sync", {"profiles": prof})
+        self.state["profiles_hash"], self.profiles_dirty = h, False
+        self.state["profiles_dirty"] = False
+        self.keep()
+        log(f"{len(prof)} Tunnel-Profil(e) in VERA gespeichert")
+        return {"count": len(prof), **(r or {})}
+
+    def profiles_import(self, client_id: int, names: list, username: str, password: str, auto: dict, store: bool) -> dict:
+        r = self.vera_call("/client/profiles/fetch", {"client_id": client_id, "names": names, "username": username, "password": password})
+        done = []
+        for p in r.get("profiles") or []:
+            meta = p.get("meta") or {}
+            src = r.get("hostname") or "VERA"
+            new = self._take_over(p["name"], p["config"], f"VERA-Profil ({src})", False,
+                                  bool(auto.get(p["name"], meta.get("auto"))), store)
+            if isinstance(meta.get("home"), dict):
+                self.state["home"][new] = {k: v for k, v in meta["home"].items() if k in ("enabled", "networks", "check")}
+            done.append(new)
+            self.event(f"Profil {p['name']} von {src} aus VERA übernommen" + (f" als {new}" if new != p["name"] else ""))
+        self.keep()
+        return {"tunnels": done}
 
     # ----- backup in VERA (tunnels + settings; sealed with a passphrase VERA never sees)
     def vera_call(self, path: str, data: dict) -> dict:
@@ -1916,6 +2216,13 @@ class Agent:
                     set_status(update_state="sucht nach Updates …")
                 if time.time() >= self.next_poll:
                     self.poll()
+                self.scan_foreign()
+                if self.profiles_dirty and STATUS.get("vera_state") == "ok":
+                    try:
+                        self.sync_profiles()
+                    except (HttpError, OSError, ValueError, CmdError) as e:
+                        log("Profile nach VERA:", getattr(e, "detail", e))
+                        self.state["profiles_dirty"] = True
                 self.watch()
                 if time.time() >= self.next_wg and self.names():
                     self.wireguard_update()
@@ -2122,7 +2429,7 @@ def parse_params(argv: list[str]) -> dict:
         elif "=" in a:
             k, v = a.split("=", 1)
             k = k.strip().lstrip("/-").upper()
-            if k in ("URL", "ENROLLKEY", "UPDATEURL", "UPDATEKEY", "UMAENROLL", "TUNNEL"):
+            if k in ("URL", "ENROLLKEY", "UPDATEURL", "UPDATEKEY", "UMAENROLL", "TUNNEL", "ADOPT", "ADOPTAUTO", "ADOPTSTORE"):
                 out[k] = v.strip().strip('"')
     return out
 
@@ -2177,6 +2484,10 @@ def install(p: dict) -> None:
     for k, n in (("ENROLLKEY", "enroll_key"), ("UPDATEKEY", "update_key"), ("UMAENROLL", "uma_enroll_key"), ("TUNNEL", "tunnel")):
         if p.get(k):
             conf[n] = p[k]
+    if p.get("ADOPT"):                                              # take over existing WireGuard tunnels: all | none
+        conf["adopt"] = p["ADOPT"].strip().lower()
+        conf["adopt_auto"] = p.get("ADOPTAUTO", "").strip() in ("1", "ja", "yes", "true")
+        conf["adopt_store"] = p.get("ADOPTSTORE", "").strip() in ("1", "ja", "yes", "true")
     if conf.get("url", "").startswith("http://"):
         log("Achtung: VERA ohne HTTPS – nur für Tests")
     save("config.json", conf)
@@ -2351,7 +2662,13 @@ def setup(argv: list[str]) -> None:
         box("VERA-Connect ist installiert und läuft als Dienst.\n\n"
             + (f"Der Rechner meldet sich bei {url} an und erscheint dort unter „Rechner“ zur Freigabe. "
                "Danach richtet sich die VPN-Verbindung von selbst ein." if url else
-               "Die Adresse von VERA fehlt noch – Rechtsklick auf das Symbol in der Taskleiste › Einstellungen."))
+               "Die Adresse von VERA fehlt noch – Rechtsklick auf das Symbol in der Taskleiste › Einstellungen.")
+            + "\n\nSind auf dem Rechner schon WireGuard-Tunnel eingerichtet, bietet das Fenster gleich an, sie zu übernehmen.")
+        if COMPILED:                            # the window asks about WireGuard tunnels that were there before
+            try:
+                spawn_detached([exe_path(), "gui", "--adopt"], breakaway=False)
+            except OSError as e:
+                log("Fenster nach dem Setup:", e)
 
 
 def send_command(req: dict, timeout: int = 180) -> dict:
@@ -2432,6 +2749,15 @@ def cli_tunnel(a) -> None:
                "origin": origin, "connect": a.connect}
     elif a.action == "rename":
         req["new"] = a.new
+    elif a.action == "found":                                      # WireGuard tunnels that were there before
+        req = {"action": "foreign_scan"}
+    elif a.action == "adopt":                                      # tunnel adopt <Name>|all [--auto] [--store]
+        r = send_command({"action": "foreign_scan"})
+        found = [f["name"] for f in (r.get("data") or {}).get("tunnels") or []]
+        names = found if a.name.lower() in ("", "all", "alle") else [a.name]
+        req = {"action": "adopt", "names": names, "auto": {n: a.auto for n in names}, "vera_store": a.store}
+    elif a.action == "auto":                                       # tunnel auto <Name> on|off
+        req.update(auto=(a.new or "on").lower() not in ("off", "aus", "0"))
     elif a.action == "home":                                       # tunnel home <Name> on|off [--networks …] [--check …]
         req.update(enabled=(a.new or "on").lower() not in ("off", "aus", "0"), networks=a.networks, check=a.check)
     _cli_result(send_command(req))
@@ -2488,11 +2814,15 @@ def main() -> None:
     gu = sub.add_parser("gui", help="Fenster: Tunnel, Live-Anzeige, Import, Sicherung")
     gu.add_argument("--data", default="")
     gu.add_argument("--selbsttest", type=float, default=0, help=argparse.SUPPRESS)
+    gu.add_argument("--adopt", action="store_true", help="gefundene WireGuard-Tunnel gleich zur Übernahme anbieten (nach dem Setup)")
     tu = sub.add_parser("tunnel", help="Tunnel verwalten (Administrator)")
-    tu.add_argument("action", choices=["list", "import", "import-qr", "connect", "disconnect", "default", "rename", "delete", "home"])
+    tu.add_argument("action", choices=["list", "import", "import-qr", "connect", "disconnect", "default", "rename", "delete", "home",
+                                       "auto", "found", "adopt"])
     tu.add_argument("name", nargs="?", default="", help="Tunnel bzw. Datei/Bild beim Import")
     tu.add_argument("new", nargs="?", default="", help="neuer Name (rename) bzw. Name beim Import")
     tu.add_argument("--connect", action="store_true", help="nach dem Import verbinden")
+    tu.add_argument("--auto", action="store_true", help="adopt: automatisch außerhalb des Heimnetzes verbinden")
+    tu.add_argument("--store", action="store_true", help="adopt: in VERA für diesen Rechner speichern")
     tu.add_argument("--networks", default="", help="home: eigene Heimnetze, z. B. 192.168.99.0/24 (leer = aus AllowedIPs)")
     tu.add_argument("--check", default="", help="home: eigene Prüfadresse host:port (leer = VERA)")
     tu.add_argument("--data", default="")
@@ -2549,7 +2879,7 @@ def main() -> None:
         sys.exit(tray.run(a.data or DATA, a.selbsttest))
     elif a.cmd == "gui":
         import gui
-        sys.exit(gui.run(a.data or DATA, a.selbsttest))
+        sys.exit(gui.run(a.data or DATA, a.selbsttest, a.adopt))
     elif a.cmd in ("tunnel", "backup", "admin-cmd"):
         DATA = a.data or DATA
         try:

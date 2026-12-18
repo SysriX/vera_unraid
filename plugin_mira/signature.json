@@ -3,8 +3,8 @@
   "key_id": "sysrix",
   "public_key": "uX87KIS2qhvI+QExNITB9/ZcxiUuFC7+rKbenCdpf1s=",
   "id": "vera",
-  "version": "1.4.0",
-  "fingerprint": "433de1feafbf414e6a91fe4bb0cc4045fdf3acde15c437867eed9a5842453ac0",
-  "signature": "uAH/2CVxyoAaftiPtY95mY8mJ2nmMcCDXCzaCUt9A57bq+mDniNWWSI9tim4S8P5YFpgx9VILodjh/MWDUIKDA==",
-  "signed_at": "2026-11-27T15:57:09+00:00"
+  "version": "1.5.0",
+  "fingerprint": "7cb8d021dfce32af0899a23a526687f763e9c9c9af38b651f5270ae7bfdc9987",
+  "signature": "b7RRuEG6DQoCgSc+AHaF3UB1Si/db4a2ia5+JTCPNiTx0xkdooIwNZmZLiPDu27+f/04s3po6nZLAFO9jaIYCQ==",
+  "signed_at": "2026-12-18T07:49:25+00:00"
 }

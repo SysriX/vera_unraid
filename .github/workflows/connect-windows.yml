@@ -140,6 +140,22 @@ jobs:
           if ($run -notmatch 'vera-connect\.exe" tray') { throw "Tray-Autostart fehlt" }
           $t = Start-Process "$env:ProgramFiles\VERA-Connect\vera-connect.exe" -ArgumentList "tray","--selbsttest","3" -PassThru -Wait -NoNewWindow
           if ($t.ExitCode -ne 0) { throw "Tray-Selbsttest" }
+          "--- Vorhandener WireGuard-Tunnel (mit WireGuard selbst eingerichtet) wird gefunden und übernommen"
+          $keys = python -c "import sys; sys.path.insert(0, 'connect'); import wgconf; a = wgconf.keypair(); b = wgconf.keypair(); print(a[0] + ' ' + b[1])"
+          $k = $keys.Trim().Split(' ')
+          New-Item -ItemType Directory -Force "$env:ProgramData\Fremd" | Out-Null
+          "[Interface]`nPrivateKey = $($k[0])`nAddress = 10.98.0.2/32`n`n[Peer]`nPublicKey = $($k[1])`nAllowedIPs = 10.98.0.0/24`nEndpoint = 127.0.0.1:51998`n" | Out-File -Encoding ascii "$env:ProgramData\Fremd\Fremd.conf"
+          & "$env:ProgramFiles\WireGuard\wireguard.exe" /installtunnelservice "$env:ProgramData\Fremd\Fremd.conf"
+          Start-Sleep 5
+          $found = (VC tunnel found) | ConvertFrom-Json
+          if (-not ($found.tunnels | Where-Object { $_.name -eq 'Fremd' })) { throw "Vorhandener Tunnel Fremd nicht gefunden: $($found | ConvertTo-Json -Depth 4)" }
+          VC tunnel adopt Fremd --auto
+          $end = (Get-Date).AddSeconds(90)
+          while ((Get-Date) -lt $end -and -not ((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\WireGuardTunnel$Fremd' -ErrorAction SilentlyContinue).ImagePath -match 'VERA-Connect')) { Start-Sleep 3 }
+          $img = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\WireGuardTunnel$Fremd' -ErrorAction SilentlyContinue).ImagePath; "ImagePath: $img"
+          if ($img -notmatch 'VERA-Connect') { throw "Tunnel Fremd wird nicht von VERA-Connect verwaltet" }
+          if (-not ((sc.exe query 'WireGuardTunnel$Fremd') -match 'RUNNING')) { throw "übernommener Tunnel läuft nicht" }
+          Write-Host "::notice title=Test::Vorhandener WireGuard-Tunnel gefunden und übernommen (läuft, automatisch)"
           "--- Setup erneut ausführen, während der Tray läuft (EXE gesperrt)"
           $tr = Start-Process $vc -ArgumentList "tray" -PassThru
           Start-Sleep 4
@@ -164,6 +180,8 @@ jobs:
           if ($LASTEXITCODE -eq 0) { throw "Tunnel noch da" }
           sc.exe query 'WireGuardTunnel$Eigen'
           if ($LASTEXITCODE -eq 0) { throw "Eigener Tunnel noch da" }
+          sc.exe query 'WireGuardTunnel$Fremd'
+          if ($LASTEXITCODE -eq 0) { throw "Übernommener Tunnel noch da" }
           Write-Host "::notice title=Test::Entfernt – alles ok"
           exit 0
 

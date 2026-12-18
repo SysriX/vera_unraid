@@ -6,6 +6,8 @@
 
 `ghcr.io/sysrix/vera:latest`
 
+> **Stand 1.5.0:** Tunnel-Profile je Rechner (VERA-Connect 1.7 legt übernommene/eigene Tunnel verschlüsselt in VERA ab; ein anderer Rechner bekommt sie nur mit dem Passwort eines VERA-Administrators) – Rechner › Details › „Tunnel-Profile in VERA“.
+>
 > **Stand 1.4.0:** Geräte-Ausweis für VERA-Connect (wie BERTA): Hardware-Fingerabdruck (SMBIOS-UUID, Mainboard-/BIOS-/Platten-Seriennummer, TPM-EK, MachineGuid), angehefteter Geräteschlüssel, von VERA signierter Ausweis, Sperrliste. Ein neuer Schlüssel derselben Rechner-Kennung wartet auf „Schlüssel übernehmen“ (der Rechner bleibt mit dem alten Schlüssel freigegeben); ein unbekannter Rechner mit gleicher Hardware wird als „gleiche Hardware wie …“ vorgeschlagen und kann **umgetragen** werden (Zugang, Tunnel, Sicherungen bleiben). Gleiche Hardware gibt nie automatisch frei. Braucht VERA-Connect 1.4.
 >
 > **Stand 1.3.1:** VERA-Connect 1.3 mit Heimnetz-Erkennung (Tunnel pausiert im eigenen Netz) – Zustand „im Heimnetz“ in den Rechner-Details.

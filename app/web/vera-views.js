@@ -230,6 +230,27 @@ function veraViews(ctx) {
   const OWN_STATE = { home: ["im Heimnetz (pausiert)", "ok"], up: ["verbunden", "ok"], idle: ["aktiv", "ok"], connecting: ["verbindet", "warn"], down: ["keine Verbindung", "bad"],
     missing: ["fehlt", "bad"], off: ["getrennt", ""] };
 
+  async function profilesBox(c, box) {
+    const a = ctx.can("admin");
+    let d;
+    try { d = await ctx.api("GET", `/api/clients/${c.id}/profiles`); } catch (e) { leeren(box, h("p", { class: "rot klein-t" }, String(e.message || e))); return; }
+    const del = async p => {
+      if (!(await bestaetigen(`Tunnel-Profil „${p.name}“ aus VERA löschen? Auf dem Rechner bleibt der Tunnel bestehen.`, "Löschen"))) return;
+      await versuch(() => ctx.api("DELETE", `/api/clients/${c.id}/profiles/${p.id}`), "Gelöscht");
+      profilesBox(c, box);
+    };
+    leeren(box,
+      h("p", { class: "leise klein-t" }, "Tunnel, die VERA-Connect auf diesem Rechner mit „in VERA speichern“ markiert hat (z. B. übernommene WireGuard-Tunnel) – in VERA verschlüsselt abgelegt. Der Rechner kann sie nach einer Neuinstallation zurückholen; ein anderer Rechner nur mit dem Passwort eines VERA-Administrators."),
+      tabelle([
+        { t: "Name", w: p => h("span", {}, p.name, p.auto ? h("span", { class: "leise klein-t" }, " · automatisch") : null) },
+        { t: "Adresse", w: p => h("span", { class: "klein-t" }, p.address || "–") },
+        { t: "Gegenstelle", w: p => h("span", { class: "klein-t" }, p.endpoint || "–") },
+        { t: "Herkunft", w: p => h("span", { class: "klein-t" }, p.origin || "–") },
+        { t: "Stand", w: p => h("span", { class: "klein-t" }, p.updated_local) },
+        { t: "", w: p => a ? h("button", { class: "klein gefahr", onclick: e => { e.stopPropagation(); del(p); } }, "Löschen") : "" }],
+        d.profiles, { leer: "Keine Tunnel-Profile in VERA" }));
+  }
+
   async function backupsBox(c, box, others) {
     const a = ctx.can("admin");
     let d;
@@ -283,6 +304,7 @@ function veraViews(ctx) {
       if (!(await bestaetigen(`${c.hostname} aus der Liste entfernen? Meldet er sich wieder, steht er erneut zur Freigabe an. Der WireGuard-Zugang bleibt bestehen.`, "Entfernen"))) return false;
       await versuch(() => ctx.api("DELETE", `/api/clients/${c.id}`), "Entfernt"); ctx.rerender();
     }, "gefahr"]);
+    const pbox = h("div", {}, h("p", { class: "leise klein-t" }, "Lade …"));
     const bbox = h("div", {}, h("p", { class: "leise klein-t" }, "Lade …"));
     dialog(`Rechner ${c.hostname}`, h("div", {},
       h("div", { class: "raster" },
@@ -307,10 +329,12 @@ function veraViews(ctx) {
         feld("Ausweis", h("div", {}, c.credential_at ? `ausgestellt ${datum(c.credential_at)}` : h("span", { class: "leise" }, "noch keiner (erst nach Freigabe)"))),
         c.pending_key ? feld("Neuer Schlüssel wartet", h("div", {}, h("code", {}, c.pending_key), h("div", { class: "klein-t" }, `seit ${datum(c.pending_since)} · ${MATCH[c.pending_match] || "?"}`))) : null),
       fpTable(c.fingerprint || {}),
+      h("h4", {}, `Tunnel-Profile in VERA${c.profiles ? ` (${c.profiles})` : ""}`), pbox,
       h("h4", {}, `Sicherungen von VERA-Connect${c.backups ? ` (${c.backups})` : ""}`), bbox,
       h("h4", {}, "Verlauf"),
       tabelle([{ t: "Zeit", w: x => datum(x.t) }, { t: "Ereignis", w: x => x.e }], c.history.slice(0, 15), { leer: "–" })), kn);
     backupsBox(c, bbox, (all || []).filter(o => o.id !== c.id && o.status === "approved"));
+    profilesBox(c, pbox);
   }
 
   async function installerCard() {
@@ -373,7 +397,7 @@ function veraViews(ctx) {
       { t: "Tunnel", w: c => c.status === "approved" ? marke(...(TUNNEL_STATE[(c.report || {}).tunnel_state] || ["–", ""])) : "" },
       { t: "Zugang", w: c => c.peer_name || "–" },
       { t: "Versionen", w: c => h("span", { class: "klein-t" }, `${c.client_version || "?"} · WG ${c.wg_version || "–"}`) },
-      { t: "Tunnel/Sicherungen", w: c => h("span", { class: "klein-t" }, `${((c.report || {}).tunnels || []).length || (c.tunnel ? 1 : 0)} · ${c.backups || 0}`) },
+      { t: "Tunnel/Profile/Sicherungen", w: c => h("span", { class: "klein-t" }, `${((c.report || {}).tunnels || []).length || (c.tunnel ? 1 : 0)} · ${c.profiles || 0} · ${c.backups || 0}`) },
       { t: "Zuletzt", w: c => h("span", { class: "klein-t" }, datum(c.last_seen), h("div", { class: "leise" }, c.last_ip)) },
       { t: "", w: c => !a ? "" : h("span", { class: "leiste" },
         c.status === "pending" && c.suggested_id ? h("button", { class: "p klein", onclick: e => { e.stopPropagation(); replaceDialog(c, d.clients); } }, "Umtragen …") : null,

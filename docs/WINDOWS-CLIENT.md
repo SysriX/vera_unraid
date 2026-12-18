@@ -2,6 +2,7 @@
 
 Ein Windows-Programm, das sich seine WireGuard-Konfiguration selbst von VERA holt, WireGuard installiert und aktuell hält, den Tunnel überwacht und sich selbst über [UMA](https://github.com/SysriX/uma_unraid) aktualisiert. Rechner einmal installieren und in VERA freigeben – danach kümmert sich niemand mehr darum, auch nicht nach einem Konfigurationsverlust, neuen Schlüsseln oder einem WireGuard-Update.
 
+> **Stand 1.7.0 (mit VERA 1.5.0):** Vorhandene WireGuard-Tunnel des Rechners werden erkannt und lassen sich übernehmen (alle oder ausgewählte, gleich nach der Installation); je Tunnel „automatisch“ (verbindet außerhalb seines Heimnetzes, pausiert darin); Heimnetz-Erkennung für jeden Tunnel (VERA, eigene Prüfadresse oder DNS des Tunnels + gemerkter Router); Tunnel-Profile je Rechner in VERA, eigene zurückholbar, die anderer Rechner nur mit dem Passwort eines VERA-Administrators.
 > **Stand 1.6.0:** Neues Tray-Symbol mit zwei Statuspunkten (links VERA, rechts WireGuard), klareres Schild, Tooltip und Menükopf mit beiden Zuständen, Hinweise bei Wechseln (VERA weg/wieder da, Tunnel ohne Verbindung, Heimnetz). Im Heimnetz (Tunnel pausiert) fragt VERA-Connect stündlich nach Updates (eine Minute nach dem Ankommen sofort), unterwegs mit laufendem Tunnel weiter alle 6 Stunden.
 > **Stand 1.5.1:** Auto-Update wie beim DORA-Agent: erste Prüfung bei UMA 2 Minuten nach dem Start, danach alle 6 Stunden; „Nach Updates suchen“ im Tray, im Fenster und als `vera-connect.exe update` (jeder Benutzer) prüft sofort. Status „Updates: aktuell / 1.5.2 verfügbar / installiert … / wartet auf Freigabe in UMA“ mit Zeitpunkt der letzten Prüfung im Fenster und unter „Status anzeigen“.
 > **Stand 1.4.0 (mit VERA 1.4.0):** Geräte-Ausweis – VERA-Connect schickt bei Anmeldung, Abfrage und UMA-Prüfung zusätzlich den Hardware-Fingerabdruck (SMBIOS-UUID, Mainboard-, BIOS- und Platten-Seriennummer, Hash des TPM-EK, MachineGuid) und den Schlüsselspeicher (`dpapi`). Den von VERA signierten Ausweis legt es als `credential.json` im Datenordner ab. Kennt VERA den Schlüssel nicht (401), meldet sich VERA-Connect neu an; ein neuer Schlüssel wartet dann in VERA auf „Schlüssel übernehmen“.
@@ -34,6 +35,9 @@ VERA-Connect-Setup.exe /S URL=https://<VERA_EXTERN> UPDATEURL=https://<UPDATE_UR
 | `ENROLLKEY` | Anmelde-Schlüssel aus VERA › Rechner (nur nötig, wenn dort einer erzeugt wurde) |
 | `UPDATEKEY` | öffentlicher Signaturschlüssel von UMA (UMA › Programme). Ohne: wird beim ersten Kontakt gemerkt |
 | `TUNNEL` | eigener Name des Tunnels in Windows (sonst der aus der Freigabe in VERA) |
+| `ADOPT` | `all` = vorhandene WireGuard-Tunnel des Rechners gleich übernehmen (für die stille Installation); ohne: das Fenster fragt nach |
+| `ADOPTAUTO` | `1` = übernommene Tunnel „automatisch“ (verbinden außerhalb des Heimnetzes) |
+| `ADOPTSTORE` | `1` = übernommene Tunnel als Profil in VERA für diesen Rechner speichern |
 | `/S` | still, ohne Fragen – für GPO, DORA, Intune |
 
 Ohne Parameter fragt das Setup nach den Adressen; leer lassen geht auch, dann im Tray unter **Einstellungen** nachtragen.
@@ -97,14 +101,39 @@ Ist der Rechner im Netz, das ein Tunnel ohnehin erreicht, braucht er den Tunnel 
 
 1. Alle paar Sekunden liest der Dienst die IPv4-Adressen der **aktiven** Netzwerkadapter (WireGuard/Wintun-Adapter, Loopback und 169.254.x.x zählen nicht).
 2. Liegt eine davon in einem **Heimnetz** des Tunnels, wird geprüft. Heimnetze sind die `AllowedIPs` des Tunnels (ohne `0.0.0.0/0`) oder – unter „Heimnetz …“ – eigene Netze. Beispiel: Adapter hat `192.168.99.57`, Tunnel erreicht `192.168.99.0/24`.
-3. **Prüfung:** VERA muss in einem der Heimnetze liegen (Name löst intern dorthin auf) und **direkt über diesen Adapter** antworten – die Anfrage geht mit der Adapter-Adresse als Absender raus, nicht durch den Tunnel – und zwar mit der Kennung (`instance`) des VERA, das der Client aus dem normalen Betrieb kennt. Ein Hotel- oder Kundennetz mit zufällig gleichem Adressbereich zählt deshalb nicht. Statt VERA kann je Tunnel eine eigene Prüfadresse `host:port` eingetragen werden (dann reicht eine TCP-Verbindung; die Adresse muss im Heimnetz liegen).
+3. **Prüfung** – je Tunnel, in dieser Reihenfolge:
+   - eigene **Prüfadresse** `host:port` (falls eingetragen) antwortet direkt über den Adapter;
+   - sonst **VERA** (falls VERA in diesen Netzen liegt) antwortet direkt mit seiner Kennung – siehe unten;
+   - sonst der **gemerkte Router** (MAC-Adresse des Standard-Gateways): stimmt er, ist es das Heimnetz; ein anderer Router mit gleichen Adressen (Hotel) zählt nicht;
+   - noch nichts gemerkt: ein **DNS-Server des Tunnels** in diesen Netzen (z. B. `DNS = 192.168.99.1`) antwortet direkt über den Adapter (TCP 53) – dann wird der Router gemerkt und entscheidet ab da allein.
+
+   Zur VERA-Prüfung: VERA muss in einem der Heimnetze liegen (Name löst intern dorthin auf) und **direkt über diesen Adapter** antworten – die Anfrage geht mit der Adapter-Adresse als Absender raus, nicht durch den Tunnel – und zwar mit der Kennung (`instance`) des VERA, das der Client aus dem normalen Betrieb kennt. Ein Hotel- oder Kundennetz mit zufällig gleichem Adressbereich zählt deshalb nicht. Statt VERA kann je Tunnel eine eigene Prüfadresse `host:port` eingetragen werden (dann reicht eine TCP-Verbindung; die Adresse muss im Heimnetz liegen).
 4. Bestanden → Tunnel **pausiert** (Windows-Dienst entfernt, Zustand „im Heimnetz – pausiert“, im Protokoll und in VERA sichtbar). Das Netz wird verlassen (Adresse weg/anders) → innerhalb von Sekunden **wieder verbunden**. Positive Prüfungen gelten 10 Minuten, negative 2 Minuten, jede Netzänderung prüft sofort neu.
 
 Hinweise:
 - Standardmäßig **an** für jeden Tunnel; abschaltbar je Tunnel (Fenster › „Heimnetz …“ bzw. `vera-connect.exe tunnel home <Name> off`).
-- Tunnel mit `0.0.0.0/0` haben keine eigenen Heimnetze – dort das Netz eintragen: `vera-connect.exe tunnel home <Name> on --networks 192.168.99.0/24`.
+- Tunnel mit `0.0.0.0/0` haben keine eigenen Heimnetze – dann gilt das /24-Netz ihres privaten DNS-Servers (z. B. `DNS = 192.168.99.1` → `192.168.99.0/24`); sonst das Netz eintragen: `vera-connect.exe tunnel home <Name> on --networks 192.168.99.0/24`.
+- Den gemerkten Router zeigt das Fenster beim Tunnel; „Heimnetz / Automatik …“ › „Gemerkten Router vergessen“ lernt ihn neu (z. B. nach Routertausch).
+- **Automatisch** (je Tunnel, „Heimnetz / Automatik …“ bzw. `vera-connect.exe tunnel auto <Name> on`): der Tunnel verbindet sich von selbst – auch nach dem Start von Windows – und pausiert nur in seinem Heimnetz. So können alle Tunnel „an“ sein, und VERA-Connect pausiert genau den, in dessen Netz der Rechner gerade ist. Von Hand getrennt bleibt er bis zum nächsten Neustart getrennt. Von mehreren automatischen Tunneln mit `0.0.0.0/0` läuft nach dem Start nur einer (der Standard-Tunnel zuerst).
 - Liegt VERA in einem anderen internen Netz als der Rechner (z. B. Server-VLAN), muss dieses Netz zu den Heimnetzen gehören – oder eine Prüfadresse im Netz des Rechners nehmen (z. B. die Firewall `192.168.99.1:443`).
 - Die Einstellungen gehören zur Sicherung in VERA.
+
+### Vorhandene WireGuard-Tunnel übernehmen
+
+War auf dem Rechner schon WireGuard für Windows mit eigenen Tunneln eingerichtet, findet VERA-Connect sie (Ordner `C:\Program Files\WireGuard\Data\Configurations` – die dort verschlüsselten `.conf.dpapi` liest der Dienst als SYSTEM – und Tunnel-Dienste `WireGuardTunnel$…`, die auf eine andere Datei zeigen):
+
+- **Nach der Installation** öffnet das Setup das Fenster und bietet die gefundenen Tunnel an: Haken je Tunnel (übernehmen), je Tunnel **automatisch**, und „in VERA für diesen Rechner speichern“. Später: gelbe Leiste oben im Fenster, Knopf „Vorhandene Tunnel …“ oder Tray › „Vorhandene Tunnel übernehmen …“.
+- Übernommene Tunnel verwaltet ab dann VERA-Connect (Live-Anzeige, Wächter, Heimnetz, Automatik, Sicherung). Ein laufender Tunnel bleibt verbunden – sein Dienst wird nur auf die Datei von VERA-Connect umgestellt. Die Originaldatei von WireGuard bleibt unverändert liegen.
+- „Nicht mehr fragen“ merkt sich die nicht übernommenen Tunnel; neue werden wieder angeboten.
+- Still (GPO/DORA): `ADOPT=all [ADOPTAUTO=1] [ADOPTSTORE=1]`; per Befehl: `vera-connect.exe tunnel found` / `tunnel adopt <Name>|all [--auto] [--store]`.
+
+### Tunnel-Profile in VERA (je Rechner)
+
+- Tunnel mit „**In VERA für diesen Rechner speichern**“ (beim Übernehmen oder unter „Heimnetz / Automatik …“) legt VERA-Connect als **Profil** in VERA ab – verschlüsselt mit dem Schlüssel von VERA (wie die privaten Schlüssel der eigenen Zugänge). Jede Änderung (umbenennen, bearbeiten, löschen, Automatik, Heimnetz) wird abgeglichen.
+- **Zurückholen** (z. B. nach Neuinstallation von Windows): Fenster › „Aus VERA übernehmen …“ › „Eigene Profile“.
+- **Profil eines anderen Rechners** übernehmen (z. B. neuer Laptop eines Mitarbeiters): dort Benutzer und Passwort eines **VERA-Administrators** eingeben › „Profile anderer Rechner laden“ › auswählen › „Übernehmen“. VERA prüft das Passwort selbst (nur Rolle Administrator), sperrt nach 5 Fehlversuchen 15 Minuten und schreibt Übernahme und Fehlversuche ins Protokoll und in den Verlauf beider Rechner.
+- In VERA: Rechner › Details › „Tunnel-Profile in VERA“ (Liste, Löschen).
+- Unterschied zur **Sicherung**: die Sicherung ist mit einem eigenen Kennwort verschlüsselt, das VERA nicht kennt (nur der Rechner/Benutzer kann sie öffnen); Profile kann VERA selbst entschlüsseln – dafür lassen sie sich mit einem Admin-Passwort auf andere Rechner übertragen.
 
 ### Sicherung in VERA
 
@@ -124,6 +153,9 @@ vera-connect.exe tunnel import-qr C:\pfad\qr.png [Name] [--connect]
 vera-connect.exe tunnel connect|disconnect|default|delete <Name>
 vera-connect.exe tunnel rename <Name> <NeuerName>
 vera-connect.exe tunnel home <Name> on|off [--networks 192.168.99.0/24,…] [--check host:port]
+vera-connect.exe tunnel auto <Name> on|off
+vera-connect.exe tunnel found
+vera-connect.exe tunnel adopt <Name>|all [--auto] [--store]
 set VC_BACKUP_PASSPHRASE=…   (sonst wird nach dem Kennwort gefragt)
 vera-connect.exe backup create [--comment "…"]
 vera-connect.exe backup list
@@ -149,6 +181,8 @@ Die Befehle gehen als Datei in `C:\ProgramData\VERA-Connect\cmd\` an den Dienst 
 | **Kein Domänen-Admin** | der Dienst läuft als SYSTEM und braucht keine gespeicherten Zugangsdaten |
 | **Verwalten nur als Administrator** | Befehle an den Dienst nur über `cmd\` (SYSTEM/Administratoren); Benutzer dürfen nur lesen und verbinden/trennen |
 | **Sicherungen** | auf dem Rechner mit Kennwort verschlüsselt; VERA kennt das Kennwort nicht, nur freigegebene Rechner, nur eigene Sicherungen |
+| **Tunnel-Profile** | in VERA verschlüsselt; ein Rechner bekommt seine eigenen, fremde nur mit dem Passwort eines VERA-Administrators (Sperre nach 5 Fehlversuchen, Protokoll) |
+| **Heimnetz** | pausiert nur bei Nachweis: Prüfadresse, VERA mit Kennung, gemerkter Router oder (erstmals) DNS des Tunnels – gleiche Adressen allein reichen nicht |
 
 ## WireGuard über UMA verteilen
 

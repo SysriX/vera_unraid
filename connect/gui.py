@@ -88,6 +88,8 @@ class App:
         self.sel: str | None = None
         self.busy = 0
         self.last_touch = 0.0
+        self.adopt_asked = False
+        self.want_adopt = False
         self.root = tk.Tk()
         self.root.title(f"{TITLE} {self._version()}")
         self.k = max(1.0, self.root.winfo_fpixels("1i") / 96)              # Windows display scaling (125 %, 150 % …)
@@ -135,8 +137,14 @@ class App:
         if not self.admin:
             ttk.Button(top, text="Als Administrator öffnen", command=self.reopen_admin).pack(side="right")
             ttk.Label(top, text="Verwalten fragt nach Administratorrechten", style="K.TLabel").pack(side="right", padx=8)
+        self.banner = tk.Frame(r, background="#fff4d6", padx=self.px(12), pady=self.px(6))
+        self.banner_txt = tk.Label(self.banner, text="", background="#fff4d6", anchor="w", justify="left")
+        self.banner_txt.pack(side="left", fill="x", expand=True)
+        ttk.Button(self.banner, text="Nicht mehr fragen", command=self.ignore_foreign).pack(side="right")
+        ttk.Button(self.banner, text="Übernehmen …", command=self.adopt_dialog).pack(side="right", padx=6)
         upd = ttk.Frame(r, padding=(12, 0, 12, 0))
         upd.pack(fill="x")
+        self.upd_frame = upd
         self.upd = ttk.Label(upd, text="", style="K.TLabel")
         self.upd.pack(side="left")
         self.btn_upd = ttk.Button(upd, text="Nach Updates suchen", command=self.check_updates)
@@ -168,9 +176,11 @@ class App:
         self.btn_ren = ttk.Button(b, text="Umbenennen …", command=self.rename)
         self.btn_del = ttk.Button(b, text="Löschen", command=self.delete)
         self.btn_def = ttk.Button(b, text="Als Standard", command=self.make_default)
-        self.btn_home = ttk.Button(b, text="Heimnetz …", command=self.home_dialog)
+        self.btn_home = ttk.Button(b, text="Heimnetz / Automatik …", command=self.home_dialog)
+        self.btn_vera = ttk.Button(b, text="Aus VERA übernehmen …", command=self.profiles_dialog)
+        self.btn_found = ttk.Button(b, text="Vorhandene Tunnel …", command=self.adopt_dialog)
         for i, w in enumerate((self.btn_new, self.btn_file, self.btn_qr, self.btn_edit, self.btn_ren, self.btn_del, self.btn_def,
-                               self.btn_home)):
+                               self.btn_home, self.btn_vera, self.btn_found)):
             w.grid(row=i // 2, column=i % 2, sticky="ew", padx=2, pady=2)
         b.columnconfigure(0, weight=1)
         b.columnconfigure(1, weight=1)
@@ -191,8 +201,9 @@ class App:
                   ("pub", "Öffentlicher Schlüssel"), ("home", "Heimnetz-Erkennung")]
         for i, (k, t) in enumerate(fields):
             ttk.Label(info, text=t, style="K.TLabel").grid(row=i // 2, column=(i % 2) * 2, sticky="w", padx=(0, 8), pady=2)
-            v = ttk.Label(info, text="–", wraplength=self.px(300))
-            v.grid(row=i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=(0, 24), pady=2)
+            wide = k == "home"                                          # last line: whole width (long texts)
+            v = ttk.Label(info, text="–", wraplength=self.px(760 if wide else 300), justify="left")
+            v.grid(row=i // 2, column=(i % 2) * 2 + 1, columnspan=3 if wide else 1, sticky="w", padx=(0, 24), pady=2)
             self.vals[k] = v
         info.columnconfigure(1, weight=1)
         info.columnconfigure(3, weight=1)
@@ -280,6 +291,19 @@ class App:
             self.tree.selection_set(self.sel)
         if not names:
             self.sel = None
+        found = st.get("foreign_tunnels") or []
+        if found:
+            self.banner_txt.config(text=f"{len(found)} vorhandene WireGuard-Tunnel gefunden: {', '.join(f['name'] for f in found)} – "
+                                        "übernehmen, damit VERA-Connect sie verwaltet (Heimnetz, Automatik, Sicherung)?")
+            if not self.banner.winfo_ismapped():
+                self.banner.pack(fill="x", before=self.upd_frame)
+            if self.want_adopt and not self.adopt_asked:
+                self.adopt_asked = True
+                self.root.after(300, self.adopt_dialog)
+        elif self.banner.winfo_ismapped():
+            self.banner.pack_forget()
+        if self.want_adopt and not found and st.get("foreign_scanned"):
+            self.want_adopt = False                                     # setup: nothing found – nothing to ask
         self.details()
         self.draw()
         live_age = time.time() - float(self.live.get("t") or 0)
@@ -300,6 +324,7 @@ class App:
     def details(self):
         t = self.row()
         manage = [self.btn_edit, self.btn_ren, self.btn_del, self.btn_def, self.btn_home]
+        self.btn_found.state(["!disabled"] if self.status.get("foreign_tunnels") else ["disabled"])
         if not t:
             self.title.config(text="Noch kein Tunnel – „Neu“, „Aus Datei“ oder „Aus QR-Bild“")
             for v in self.vals.values():
@@ -332,6 +357,12 @@ class App:
             htxt = ", ".join(t["home_networks"]) + " · Prüfung: " + (hc.get("check") or "VERA")
         if t.get("state") == "home" and t.get("home_why"):
             htxt = "pausiert – " + t["home_why"] + "\n" + htxt
+        fp = t.get("home_fp") or {}
+        if fp.get("mac"):
+            htxt += f"\nRouter gemerkt: {fp['mac']} ({fp.get('net', '')})"
+        flags = [x for x, on in (("automatisch außerhalb des Heimnetzes", t.get("auto")), ("in VERA gespeichert", t.get("vera_store"))) if on]
+        if flags:
+            htxt += "\n" + " · ".join(flags)
         self.vals["home"].config(text=htxt)
         allowed = self.status.get("allow_disconnect", True) or t["source"] != "vera"
         if t["on"]:
@@ -644,17 +675,173 @@ class App:
                   style="K.TLabel").grid(row=3, column=1, sticky="w")
         ttk.Label(f, text="Prüfadresse").grid(row=4, column=0, sticky="w", pady=(10, 4))
         ttk.Entry(f, textvariable=cv, width=44).grid(row=4, column=1, sticky="w", pady=(10, 4))
-        ttk.Label(f, text="leer = VERA (empfohlen); sonst host:port, z. B. 192.168.99.1:443 – muss im Heimnetz liegen",
-                  style="K.TLabel").grid(row=5, column=1, sticky="w")
+        ttk.Label(f, text="leer = automatisch: VERA (wenn im Heimnetz), sonst der DNS-Server des Tunnels; danach erkennt "
+                          "VERA-Connect das Heimnetz am gemerkten Router. Eigene Adresse: host:port, z. B. 192.168.99.1:443",
+                  style="K.TLabel", wraplength=self.px(520), justify="left").grid(row=5, column=1, sticky="w")
+        av = tk.BooleanVar(value=bool(t.get("auto")))
+        sv = tk.BooleanVar(value=bool(t.get("vera_store")))
+        fv = tk.BooleanVar(value=False)
+        ttk.Checkbutton(f, text="Automatisch verbinden, wenn der Rechner nicht im Heimnetz ist (auch nach dem Start von Windows)",
+                        variable=av).grid(row=6, column=0, columnspan=2, sticky="w", pady=(12, 2))
+        if t["source"] != "vera":
+            ttk.Checkbutton(f, text="In VERA für diesen Rechner speichern (Profil – zurückholbar nach Neuinstallation)",
+                            variable=sv).grid(row=7, column=0, columnspan=2, sticky="w", pady=2)
+        fp = t.get("home_fp") or {}
+        if fp.get("mac"):
+            ttk.Checkbutton(f, text=f"Gemerkten Router {fp['mac']} vergessen (neu lernen)", variable=fv).grid(row=8, column=0, columnspan=2,
+                                                                                                         sticky="w", pady=2)
 
         def ok():
-            req = {"action": "home", "name": t["name"], "enabled": ev.get(), "networks": nv.get(), "check": cv.get()}
+            req = {"action": "home", "name": t["name"], "enabled": ev.get(), "networks": nv.get(), "check": cv.get(),
+                   "auto": av.get(), "forget": fv.get()}
+            if t["source"] != "vera":
+                req["vera_store"] = sv.get()
             d.destroy()
-            self.command(req, lambda r: self._after_change(t["name"], "Heimnetz-Erkennung gespeichert"))
+            self.command(req, lambda r: self._after_change(t["name"], "Heimnetz und Automatik gespeichert"))
         bar = ttk.Frame(f)
-        bar.grid(row=6, column=0, columnspan=2, sticky="e", pady=(12, 0))
+        bar.grid(row=9, column=0, columnspan=2, sticky="e", pady=(12, 0))
         ttk.Button(bar, text="Speichern", command=ok).pack(side="left", padx=6)
         ttk.Button(bar, text="Abbrechen", command=d.destroy).pack(side="left")
+
+    # ----- tunnels that were on the computer before
+    def ignore_foreign(self):
+        if messagebox.askyesno(TITLE, "Die gefundenen WireGuard-Tunnel nicht übernehmen und nicht mehr nachfragen?\n"
+                                      "Sie bleiben in WireGuard wie bisher.", parent=self.root):
+            self.command({"action": "foreign_ignore"}, lambda r: self._after_change(None, "Wird nicht mehr nachgefragt"))
+
+    def adopt_dialog(self):
+        found = self.status.get("foreign_tunnels") or []
+        if not found:
+            messagebox.showinfo(TITLE, "Keine weiteren WireGuard-Tunnel auf diesem Rechner gefunden.", parent=self.root)
+            return
+        d = tk.Toplevel(self.root)
+        d.title("Vorhandene WireGuard-Tunnel übernehmen")
+        d.transient(self.root)
+        f = ttk.Frame(d, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="Auf diesem Rechner sind schon WireGuard-Tunnel eingerichtet. Übernommene Tunnel verwaltet ab jetzt "
+                          "VERA-Connect: Live-Anzeige, Heimnetz-Erkennung, Automatik, Sicherung. Laufende Tunnel bleiben verbunden.",
+                  wraplength=self.px(700), justify="left").grid(row=0, column=0, columnspan=6, sticky="w", pady=(0, 10))
+        for c, txt in enumerate(("übernehmen", "Name", "Adresse", "Gegenstelle", "Heimnetz", "automatisch")):
+            ttk.Label(f, text=txt, style="K.TLabel").grid(row=1, column=c, sticky="w", padx=4)
+        take, auto = {}, {}
+        for i, t in enumerate(found):
+            take[t["name"]], auto[t["name"]] = tk.BooleanVar(value=True), tk.BooleanVar(value=not t.get("full_tunnel"))
+            ttk.Checkbutton(f, variable=take[t["name"]]).grid(row=2 + i, column=0, padx=4)
+            ttk.Label(f, text=t["name"] + (" (läuft)" if t.get("running") else "")).grid(row=2 + i, column=1, sticky="w", padx=4)
+            ttk.Label(f, text=t.get("address") or "–").grid(row=2 + i, column=2, sticky="w", padx=4)
+            ttk.Label(f, text=t.get("endpoint") or "–").grid(row=2 + i, column=3, sticky="w", padx=4)
+            ttk.Label(f, text=", ".join(t.get("home_networks") or []) or ("alles (0.0.0.0/0)" if t.get("full_tunnel") else "–")).grid(
+                row=2 + i, column=4, sticky="w", padx=4)
+            ttk.Checkbutton(f, variable=auto[t["name"]]).grid(row=2 + i, column=5, padx=4)
+        n = 2 + len(found)
+        ttk.Label(f, text="„automatisch“ = verbindet sich von selbst, sobald der Rechner nicht im Heimnetz des Tunnels ist, "
+                          "und pausiert dort. Lässt sich später je Tunnel unter „Heimnetz / Automatik …“ ändern.",
+                  style="K.TLabel", wraplength=self.px(700), justify="left").grid(row=n, column=0, columnspan=6, sticky="w", pady=(10, 4))
+        sv = tk.BooleanVar(value=True)
+        ttk.Checkbutton(f, text="Übernommene Tunnel in VERA für diesen Rechner speichern (in VERA verschlüsselt abgelegt)",
+                        variable=sv).grid(row=n + 1, column=0, columnspan=6, sticky="w")
+        bar = ttk.Frame(f)
+        bar.grid(row=n + 2, column=0, columnspan=6, sticky="ew", pady=(12, 0))
+
+        def setall(v):
+            for x in take.values():
+                x.set(v)
+
+        def ok():
+            names = [k for k, v in take.items() if v.get()]
+            if not names:
+                d.destroy()
+                return
+            req = {"action": "adopt", "names": names, "auto": {k: auto[k].get() for k in names}, "vera_store": sv.get()}
+            d.destroy()
+            self.command(req, lambda r: messagebox.showinfo(TITLE, "Übernommen: " + (", ".join(r.get("tunnels") or []) or "nichts"),
+                                                            parent=self.root), "Übernehme die Tunnel …")
+        ttk.Button(bar, text="Alle", command=lambda: setall(True)).pack(side="left")
+        ttk.Button(bar, text="Keine", command=lambda: setall(False)).pack(side="left", padx=6)
+        ttk.Button(bar, text="Abbrechen", command=d.destroy).pack(side="right")
+        ttk.Button(bar, text="Übernehmen", command=ok).pack(side="right", padx=6)
+
+    # ----- profiles in VERA (own ones, other computers with a VERA admin password)
+    def profiles_dialog(self):
+        d = tk.Toplevel(self.root)
+        d.title("Tunnel aus VERA übernehmen")
+        d.transient(self.root)
+        d.geometry(f"{self.px(880)}x{self.px(520)}")
+        f = ttk.Frame(d, padding=12)
+        f.pack(fill="both", expand=True)
+        top = ttk.Frame(f)
+        top.pack(fill="x")
+        ttk.Label(top, text="Eigene Profile dieses Rechners lassen sich direkt übernehmen. Für Profile eines anderen Rechners "
+                            "ist der Benutzer und das Passwort eines VERA-Administrators nötig (wird nur an VERA geschickt).",
+                  wraplength=self.px(840), justify="left").pack(anchor="w")
+        cred = ttk.Frame(f)
+        cred.pack(fill="x", pady=8)
+        uv, pv = tk.StringVar(), tk.StringVar()
+        ttk.Label(cred, text="VERA-Admin").pack(side="left")
+        ttk.Entry(cred, textvariable=uv, width=18).pack(side="left", padx=6)
+        ttk.Label(cred, text="Passwort").pack(side="left")
+        ttk.Entry(cred, textvariable=pv, show="•", width=22).pack(side="left", padx=6)
+        bar = ttk.Frame(f)
+        bar.pack(side="bottom", fill="x", pady=(8, 0))
+        tv = ttk.Treeview(f, columns=("host", "addr", "endp", "auto"), show="tree headings", selectmode="extended")
+        tv.heading("#0", text="Profil")
+        for k, t_, w in (("host", "Rechner", 160), ("addr", "Adresse", 160), ("endp", "Gegenstelle", 200), ("auto", "automatisch", 90)):
+            tv.heading(k, text=t_)
+            tv.column(k, width=self.px(w))
+        tv.column("#0", width=self.px(180))
+        tv.pack(fill="both", expand=True)
+        items: dict[str, tuple] = {}
+
+        def fill(clients, own_host):
+            for iid in tv.get_children():
+                tv.delete(iid)
+            items.clear()
+            for c in clients:
+                for p in c["profiles"]:
+                    iid = f"{c['client_id']}:{p['name']}"
+                    items[iid] = (c["client_id"], p["name"])
+                    tv.insert("", "end", iid=iid, text=p["name"], values=(c.get("hostname") or own_host, p.get("address", ""),
+                                                                          p.get("endpoint", ""), "ja" if p.get("auto") else ""))
+            if not items:
+                tv.insert("", "end", text="(keine Profile)", values=("", "", "", ""))
+
+        def load_own():
+            self.command({"action": "profiles_own"}, lambda r: fill([{"client_id": 0, "hostname": "dieser Rechner", "profiles": r.get("profiles") or []}], "dieser Rechner"),
+                         "Lade die Profile aus VERA …")
+
+        def load_others():
+            if not uv.get() or not pv.get():
+                messagebox.showerror(TITLE, "Benutzer und Passwort eines VERA-Administrators eingeben.", parent=d)
+                return
+            self.command({"action": "profiles_others", "username": uv.get(), "password": pv.get()},
+                         lambda r: fill(r.get("clients") or [], "?"), "Frage VERA …")
+
+        def take():
+            sel = [items[i] for i in tv.selection() if i in items]
+            if not sel:
+                messagebox.showinfo(TITLE, "Erst Profile auswählen (Strg/Umschalt für mehrere).", parent=d)
+                return
+            cids = {c for c, _ in sel}
+            if len(cids) > 1:
+                messagebox.showerror(TITLE, "Bitte Profile von nur einem Rechner auf einmal übernehmen.", parent=d)
+                return
+            cid = cids.pop()
+            if cid and not (uv.get() and pv.get()):
+                messagebox.showerror(TITLE, "Für Profile eines anderen Rechners: Benutzer und Passwort eines VERA-Administrators.", parent=d)
+                return
+            req = {"action": "profiles_import", "client_id": cid, "names": [n for _, n in sel], "username": uv.get(), "password": pv.get(),
+                   "vera_store": store.get()}
+            d.destroy()
+            self.command(req, lambda r: messagebox.showinfo(TITLE, "Übernommen: " + (", ".join(r.get("tunnels") or []) or "nichts"),
+                                                            parent=self.root), "Übernehme die Profile …")
+        store = tk.BooleanVar(value=True)
+        ttk.Button(cred, text="Profile anderer Rechner laden", command=load_others).pack(side="left", padx=6)
+        ttk.Button(cred, text="Eigene Profile", command=load_own).pack(side="left")
+        ttk.Checkbutton(bar, text="übernommene Tunnel auch für diesen Rechner in VERA speichern", variable=store).pack(side="left")
+        ttk.Button(bar, text="Schließen", command=d.destroy).pack(side="right")
+        ttk.Button(bar, text="Übernehmen", command=take).pack(side="right", padx=6)
+        load_own()
 
     # ----- backup
     def backup_create(self):
@@ -763,7 +950,7 @@ def _single_instance() -> bool:
     return True
 
 
-def run(data: str, selftest: float = 0) -> int:
+def run(data: str, selftest: float = 0, adopt: bool = False) -> int:
     if not selftest and not _single_instance():
         return 0
     try:
@@ -771,6 +958,7 @@ def run(data: str, selftest: float = 0) -> int:
     except (AttributeError, OSError):
         pass
     app = App(data)
+    app.want_adopt = adopt                                              # after setup: ask about tunnels found
     if selftest:
         app.root.after(int(selftest * 1000), app.root.destroy)
         app.root.mainloop()

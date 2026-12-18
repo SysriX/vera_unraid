@@ -5,6 +5,7 @@
     match(local, networks)             -> (ip, network) | None      a local address inside one of them
     probe_vera(url, source_ip, ctx)    -> dict | None               /.well-known/sysrix-app of VERA, sent from that local address
     probe_tcp(host, port, source_ip)   -> bool                      plain TCP check (own check address without VERA)
+    gateway_mac(local_ip)              -> "aa:bb:…" | ""            MAC of the default gateway behind that address (router fingerprint)
 
 A match alone is not enough (a hotel can use 192.168.99.0/24 as well): the tunnel is only paused if the check address –
 by default VERA itself – answers *through the local adapter* (source address bound, Windows sends from the interface
@@ -22,6 +23,7 @@ import ssl
 from urllib.parse import urlsplit
 
 SIM_FILE = "sim-local-ips.txt"                      # simulation: one "ip/prefix" per line in the data folder
+SIM_GW = "sim-gateway.txt"                          # simulation: MAC of the default gateway
 
 
 class _IpAddrRow(ctypes.Structure):
@@ -84,7 +86,9 @@ def local_ipv4(exclude_ips=(), data: str | None = None) -> list[tuple[str, int, 
 
 
 def networks_of(summary: dict, override=None) -> list:
-    """Networks that identify the home network of a tunnel: the override, else its AllowedIPs (IPv4, not 0.0.0.0/0)."""
+    """Networks that identify the home network of a tunnel: the override, else its AllowedIPs (IPv4, not 0.0.0.0/0).
+    A tunnel that takes all traffic (0.0.0.0/0) has no such networks – then the /24 of its private DNS servers
+    (typically the router at home, e.g. DNS = 192.168.99.1) stands for the home network."""
     src = override or [a for p in summary.get("peers", []) for a in p.get("allowed_ips", [])]
     nets = []
     for a in src:
@@ -94,7 +98,61 @@ def networks_of(summary: dict, override=None) -> list:
             continue
         if n.version == 4 and n.prefixlen >= (1 if override else 8) and (override or not n.is_loopback):
             nets.append(n)
+    if not nets and not override:
+        for d in summary.get("dns", []):
+            try:
+                a = ipaddress.ip_address(str(d).strip())
+            except ValueError:
+                continue
+            if a.version == 4 and a.is_private and not a.is_loopback:
+                n = ipaddress.ip_network(f"{a}/24", strict=False)
+                if n not in nets:
+                    nets.append(n)
     return nets
+
+
+def dns_in(summary: dict, nets: list) -> list[str]:
+    """DNS servers of the tunnel that lie inside its home networks (they answer on the LAN when at home)."""
+    out = []
+    for d in summary.get("dns", []):
+        try:
+            a = ipaddress.ip_address(str(d).strip())
+        except ValueError:
+            continue
+        if a.version == 4 and any(a in n for n in nets):
+            out.append(str(a))
+    return out
+
+
+class _ForwardRow(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_uint32) for n in ("dest", "mask", "policy", "nexthop", "ifindex", "type", "proto", "age", "nexthop_as",
+                                               "m1", "m2", "m3", "m4", "m5")]
+
+
+def gateway_mac(local_ip: str, data: str | None = None) -> str:
+    """MAC address of the default gateway of the adapter that owns local_ip – the fingerprint of a network
+    (another network with the same addresses has a different router). "" if unknown."""
+    if data and os.path.exists(os.path.join(data, SIM_GW)):
+        return open(os.path.join(data, SIM_GW), encoding="utf-8").read().strip().lower()
+    if os.name != "nt":
+        return ""
+    try:
+        ip_raw = int.from_bytes(socket.inet_aton(local_ip), "little")
+        idx = next((r.dwIndex for r in _table(ctypes.windll.iphlpapi.GetIpAddrTable, _IpAddrRow) if r.dwAddr == ip_raw), None)
+        if idx is None:
+            return ""
+        routes = [r for r in _table(ctypes.windll.iphlpapi.GetIpForwardTable, _ForwardRow)
+                  if r.dest == 0 and r.mask == 0 and r.ifindex == idx and r.nexthop]
+        if not routes:
+            return ""
+        gw = min(routes, key=lambda r: r.m1).nexthop
+        mac = (ctypes.c_ubyte * 8)()
+        ln = ctypes.c_ulong(8)
+        if ctypes.windll.iphlpapi.SendARP(gw, ip_raw, ctypes.byref(mac), ctypes.byref(ln)) != 0 or not ln.value:
+            return ""
+        return ":".join(f"{b:02x}" for b in mac[:ln.value])
+    except (OSError, ValueError, AttributeError):
+        return ""
 
 
 def match(local: list, networks: list):
